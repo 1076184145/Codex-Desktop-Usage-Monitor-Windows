@@ -15,6 +15,8 @@ import {
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { UsageHistory, quotaWindowId } from "./usage/history.mjs";
+import { estimateRequestCost, loadModelRates } from "./usage/session-cost.mjs";
+import { TurnSpeedSamples, turnSpeedSample, requestOutputTokens, completedTurnSpeed } from "./usage/turn-speed.mjs";
 import {
   LOCAL_TOKEN_ACTIVE_SCAN_MS,
   LOCAL_TOKEN_IDLE_SCAN_MS,
@@ -33,6 +35,8 @@ const CONTEXT_COMPACTED_MARKER = Buffer.from('"type":"compacted"', "utf8");
 const TASK_COMPLETE_MARKER = Buffer.from('"task_complete"', "utf8");
 const TASK_STARTED_MARKER = Buffer.from('"task_started"', "utf8");
 const RESPONSE_ITEM_MARKER = Buffer.from('"response_item"', "utf8");
+const RESPONSE_USAGE_MARKER = Buffer.from('"token_usage_record"', "utf8");
+const ITEM_COMPLETE_MARKER = Buffer.from('"item_completed"', "utf8");
 const EXECUTION_ACTIVITY_WINDOW_MS = 5 * 60 * 1000;
 const TURN_ABORTED_MARKER = Buffer.from('"turn_aborted"', "utf8");
 const SESSION_STATUS_VALUES = new Set(["running", "completed", "quota-paused", "paused"]);
@@ -286,7 +290,9 @@ function localDateKey(now) {
 }
 
 function readTokenField(value, camelCase, snakeCase) {
-  const number = Number(value?.[camelCase] ?? value?.[snakeCase]);
+  const raw = value?.[camelCase] ?? value?.[snakeCase];
+  if (typeof raw !== "number" && !(typeof raw === "string" && raw.trim())) return null;
+  const number = Number(raw);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
@@ -296,6 +302,10 @@ function normalizeProviderId(value) {
 
 function normalizeLocalId(value) {
   return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+function usageModel(record) {
+  return normalizeLocalId(record?.model ?? record?.model_slug ?? record?.modelSlug);
 }
 
 export function conversationTokenDelta(current, previous) {
@@ -333,8 +343,10 @@ export function parseLocalTokenContextEvent(line) {
     const payload = item?.payload;
     if (!payload || typeof payload !== "object") return null;
     const source = payload?.source;
+    const model = usageModel(payload);
     return {
       kind: "session",
+      ...(model && { model }),
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       sessionId: normalizeLocalId(payload?.id ?? payload?.session_id),
       parentThreadId: normalizeLocalId(payload?.parent_thread_id),
@@ -344,8 +356,11 @@ export function parseLocalTokenContextEvent(line) {
   }
   if (item?.type === "turn_context") {
     const turnId = normalizeLocalId(item?.payload?.turn_id ?? item?.payload?.turnId);
+    const model = usageModel(item.payload) ?? usageModel(item.payload?.collaboration_mode?.settings);
+    if (!turnId && model) return { kind: "model", model };
     return turnId ? {
       kind: "turn",
+      ...(model && { model }),
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       turnId,
     } : null;
@@ -358,8 +373,10 @@ export function parseLocalTokenContextEvent(line) {
       ?? settings?.model_provider
       ?? settings?.modelProvider,
     );
-    return modelProvider ? {
+    const model = usageModel(settings);
+    return modelProvider || model ? {
       kind: "settings",
+      ...(model && { model }),
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       modelProvider,
     } : null;
@@ -423,9 +440,13 @@ export function parseLocalTaskCompleteEvent(line) {
   const timestamp = Date.parse(String(item?.timestamp ?? ""));
   if (!Number.isFinite(timestamp)) return null;
   const turnId = normalizeLocalId(payload?.turn_id ?? payload?.turnId);
+  const ttftMs = payload.time_to_first_token_ms;
+  const reportedStartAt = payload.started_at_ms ?? (Number.isSafeInteger(payload.started_at) ? payload.started_at * 1000 : null);
   return {
     timestamp,
     turnId,
+    ...(Number.isSafeInteger(ttftMs) && ttftMs >= 0 && { ttftMs }),
+    ...(Number.isSafeInteger(reportedStartAt) && reportedStartAt > 0 && reportedStartAt < timestamp && { reportedStartAt }),
     durationMs: Number.isSafeInteger(payload?.duration_ms) && payload.duration_ms >= 0 ? payload.duration_ms : null,
     errorInfo: typeof payload?.error?.codex_error_info === "string" ? payload.error.codex_error_info : null,
     errorMessage: typeof payload?.error?.message === "string" ? payload.error.message : null,
@@ -487,6 +508,8 @@ export function parseLocalTokenUsageEvent(line, expectedDate = null) {
     totalTokens,
     totalInputTokens,
     totalCachedInputTokens,
+    totalOutputTokens: readTokenField(total, "outputTokens", "output_tokens"),
+    model: usageModel(last) ?? usageModel(payload.info) ?? usageModel(payload.tokenUsage) ?? usageModel(payload),
     inputTokens,
     cachedInputTokens,
     outputTokens: readTokenField(last, "outputTokens", "output_tokens"),
@@ -774,6 +797,8 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
           || line.indexOf(TASK_COMPLETE_MARKER) >= 0
           || line.indexOf(TASK_STARTED_MARKER) >= 0
           || line.indexOf(RESPONSE_ITEM_MARKER) >= 0
+          || line.indexOf(RESPONSE_USAGE_MARKER) >= 0
+          || line.indexOf(ITEM_COMPLETE_MARKER) >= 0
           || line.indexOf(TURN_ABORTED_MARKER) >= 0) {
           onLine(line.toString("utf8"));
         }
@@ -797,6 +822,7 @@ export class LocalCodexTokenTracker {
     idleScanIntervalMs = LOCAL_TOKEN_IDLE_SCAN_MS,
     activeWindowMs = LOCAL_TOKEN_ACTIVE_WINDOW_MS,
     officialModelProviders = null,
+    modelRates = loadModelRates(),
     history = null,
     now = () => Date.now(),
     onUpdate = () => {},
@@ -804,6 +830,7 @@ export class LocalCodexTokenTracker {
     this.sessionRoot = sessionRoot ? path.resolve(sessionRoot) : null;
     this.counterPath = counterPath ? path.resolve(counterPath) : null;
     this.history = history;
+    this.modelRates = modelRates;
     this.scanIntervalMs = Math.max(500, Number(scanIntervalMs) || LOCAL_TOKEN_ACTIVE_SCAN_MS);
     this.idleScanIntervalMs = Math.max(1000, Number(idleScanIntervalMs) || LOCAL_TOKEN_IDLE_SCAN_MS);
     this.activeWindowMs = Math.max(this.scanIntervalMs, Number(activeWindowMs) || LOCAL_TOKEN_ACTIVE_WINDOW_MS);
@@ -848,7 +875,9 @@ export class LocalCodexTokenTracker {
       lifetimeTokens: null,
       currentThreadId: null,
       currentTaskTokens: null,
+      sessionCost: null,
       lastTurnTokens: null,
+      lastTurnSpeed: null,
       currentStatus: null,
       executionTimeMs: null,
       executionTimeEstimated: false,
@@ -947,7 +976,13 @@ export class LocalCodexTokenTracker {
       && this.view.lifetimeTokens === view.lifetimeTokens
       && this.view.currentThreadId === view.currentThreadId
       && this.view.currentTaskTokens === view.currentTaskTokens
+      && this.view.sessionCost?.usd === view.sessionCost?.usd
+      && this.view.sessionCost?.usedDefault === view.sessionCost?.usedDefault
+      && this.view.sessionCost?.partial === view.sessionCost?.partial
       && this.view.lastTurnTokens === view.lastTurnTokens
+      && this.view.lastTurnSpeed?.durationMs === view.lastTurnSpeed?.durationMs
+      && this.view.lastTurnSpeed?.outputTokens === view.lastTurnSpeed?.outputTokens
+      && this.view.lastTurnSpeed?.basis === view.lastTurnSpeed?.basis
       && this.view.currentStatus === view.currentStatus
       && this.view.executionTimeMs === view.executionTimeMs
       && this.view.executionTimeEstimated === view.executionTimeEstimated
@@ -1065,7 +1100,9 @@ export class LocalCodexTokenTracker {
     return {
       currentThreadId: threadId,
       currentTaskTokens: tokens.tokens,
+      sessionCost: tokens.sessionCost ?? null,
       lastTurnTokens: tokens.lastTokens,
+      lastTurnSpeed: tokens.lastTurnSpeed ?? null,
       lastTurnCacheHitRate: tokens.lastCacheRate,
       currentStatus: SESSION_STATUS_VALUES.has(task?.currentStatus) ? task.currentStatus : null,
       ...this.executionView(threadId, now),
@@ -1146,7 +1183,16 @@ export class LocalCodexTokenTracker {
       turns.set(turnId, turn = { startAt: null, endAt: null, activityAt: event.timestamp, durationMs: null, ended: false, incomplete: false });
     }
     turn.activityAt = Math.max(turn.activityAt, event.timestamp);
-    if (kind === "start" && turn.startAt === null) turn.startAt = event.timestamp;
+    if (kind === "start") turn.startAt = Math.min(turn.startAt ?? Infinity, event.timestamp);
+    if (kind === "context") turn.contextAt = Math.min(turn.contextAt ?? Infinity, event.timestamp);
+    if (kind === "complete") {
+      if (event.ttftMs != null) turn.ttftMs = event.ttftMs;
+      if (event.reportedStartAt != null) turn.reportedStartAt = event.reportedStartAt;
+    }
+    if (kind !== "activity") {
+      const stats = this.turnCacheStats.get(executionThreadId);
+      if (stats?.completions.has(turnId)) stats.dirty = true;
+    }
     if (kind === "complete" || kind === "abort") {
       turn.ended = true;
       if (turn.endAt === null) turn.endAt = event.timestamp;
@@ -1191,16 +1237,42 @@ export class LocalCodexTokenTracker {
     };
   }
 
-  observeTurnCache(state, event, completed = false) {
-    if (completed && event.turnId && state.currentTurnId && event.turnId !== state.currentTurnId) return;
+  turnStats(threadId) {
+    let stats = this.turnCacheStats.get(threadId);
+    if (!stats) {
+      stats = { events: new Map(), completions: new Map(), speedSamples: new Map(), dirty: true };
+      this.turnCacheStats.set(threadId, stats);
+    }
+    return stats;
+  }
+
+  observeTurnSpeedSample(state, sample) {
     const threadId = state.executionThreadId || state.threadId;
-    const turnId = event.turnId || state.currentTurnId;
+    const turnId = sample.turnId || state.executionTurnId || state.currentTurnId;
+    if (!threadId || !turnId || (sample.threadId && sample.threadId !== threadId)) return;
+    if (state.executionForked && (sample.at < state.executionSessionTimestamp
+      || (uuidV7Timestamp(turnId) ?? 0) < state.executionSessionTimestamp)) return;
+    const stats = this.turnStats(threadId);
+    let samples = stats.speedSamples.get(turnId);
+    if (!samples) stats.speedSamples.set(turnId, samples = new TurnSpeedSamples());
+    samples.add(sample);
+    if (stats.completions.has(turnId)) stats.dirty = true;
+  }
+
+  observeTurnCache(state, event, completed = false) {
+    const threadId = state.executionThreadId || state.threadId;
+    const activeTurnId = state.executionTurnId || state.currentTurnId;
+    if (completed && event.turnId && activeTurnId && event.turnId !== activeTurnId) return;
+    const turnId = event.turnId || activeTurnId;
     if (!threadId || (state.executionForked && event.timestamp < state.executionSessionTimestamp)) return;
-    const stats = this.turnCacheStats.get(threadId) || { events: new Map(), completions: new Map(), dirty: true };
+    const stats = this.turnStats(threadId);
     if (completed && turnId) stats.completions.set(turnId, Math.max(stats.completions.get(turnId) || 0, event.timestamp));
-    else if (!completed) stats.events.set(event.identity, { ...event, turnId });
+    else if (!completed) {
+      const prior = stats.events.get(event.identity);
+      const model = event.model ?? state.currentModel ?? state.settingsModel ?? prior?.model ?? null;
+      stats.events.set(event.identity, { ...event, turnId: turnId ?? prior?.turnId, model });
+    }
     stats.dirty = true;
-    this.turnCacheStats.set(threadId, stats);
   }
 
   taskTokenView(threadId) {
@@ -1208,16 +1280,30 @@ export class LocalCodexTokenTracker {
     if (!stats) return { tokens: null, cacheRate: null, lastTokens: null, lastCacheRate: null };
     if (!stats.dirty) return stats.view;
     let previousTotal = null, tokens = 0, input = 0, cached = 0;
+    let previousEvent = null, costMicroUsd = 0, pricedEvents = 0;
+    let usedDefault = false, partial = false;
     const turns = new Map();
     for (const event of [...stats.events.values()].sort((a, b) => a.timestamp - b.timestamp)) {
       if (event.totalTokens !== null && event.totalTokens === previousTotal) continue;
       if (event.totalTokens !== null) previousTotal = event.totalTokens;
+      const cost = estimateRequestCost(event, previousEvent, this.modelRates);
+      const output = requestOutputTokens(event, previousEvent);
+      previousEvent = event;
+      if (cost) {
+        costMicroUsd += cost.microUsd;
+        pricedEvents++;
+        usedDefault ||= cost.usedDefault;
+      } else if (event.tokens > 0) {
+        partial = true;
+      }
       tokens += event.tokens;
       if (Number.isSafeInteger(event.inputTokens)) input += event.inputTokens;
       if (Number.isSafeInteger(event.cachedInputTokens)) cached += event.cachedInputTokens;
       if (!event.turnId || event.timestamp > (stats.completions.get(event.turnId) ?? Infinity)) continue;
-      const turn = turns.get(event.turnId) || { tokens: 0, input: 0, cached: 0, valid: true };
+      const turn = turns.get(event.turnId) || { tokens: 0, input: 0, cached: 0, valid: true, output: 0, validOutput: true };
       turn.tokens += event.tokens;
+      if (Number.isSafeInteger(output) && output >= 0) turn.output += output;
+      else turn.validOutput = false;
       if (Number.isSafeInteger(event.inputTokens) && Number.isSafeInteger(event.cachedInputTokens)) {
         turn.input += event.inputTokens; turn.cached += event.cachedInputTokens;
       } else turn.valid = false;
@@ -1226,8 +1312,11 @@ export class LocalCodexTokenTracker {
     const last = [...stats.completions.entries()].sort((a, b) => b[1] - a[1])[0];
     const turn = last ? turns.get(last[0]) : null;
     stats.view = { tokens: stats.events.size && Number.isSafeInteger(tokens) ? tokens : null,
+      sessionCost: pricedEvents && Number.isFinite(costMicroUsd) ? { usd: costMicroUsd / 1_000_000, usedDefault, partial } : null,
       cacheRate: input > 0 ? Math.min(100, 100 * cached / input) : null,
       lastTokens: last ? (turn?.tokens ?? 0) : null,
+      lastTurnSpeed: last ? completedTurnSpeed(this.threadExecutions.get(threadId)?.get(last[0]), last[1],
+        turn?.validOutput ? turn.output : null, stats.speedSamples.get(last[0])) : null,
       lastCacheRate: turn?.valid && turn.input > 0 ? Math.min(100, 100 * turn.cached / turn.input) : null };
     stats.dirty = false;
     return stats.view;
@@ -1265,6 +1354,8 @@ export class LocalCodexTokenTracker {
           logicalSessionId: null,
           fallbackProvider: null,
           currentProvider: null,
+          settingsModel: null,
+          currentModel: null,
           currentTurnId: null,
           currentTurnTokens: 0,
           lastCompletedTurnTokens: null,
@@ -1306,13 +1397,18 @@ export class LocalCodexTokenTracker {
                 if (context.sessionId) state.logicalSessionId = context.sessionId;
                 if (!state.fileMetaSeen && (!state.threadId || context.sessionId === state.threadId)) {
                   state.fileMetaSeen = true;
+                  state.settingsModel = context.model ?? null;
                   state.forked = context.forked;
                   state.forkReady = !context.forked;
                   state.forkSessionTimestamp = uuidV7Timestamp(context.sessionId) ?? context.timestamp;
                 }
               } else if (context.kind === "settings") {
-                state.currentProvider = context.modelProvider || state.fallbackProvider;
+                if (context.modelProvider) state.currentProvider = context.modelProvider;
+                if (context.model) state.currentModel = state.settingsModel = context.model;
+              } else if (context.kind === "model") {
+                state.currentModel = context.model;
               } else if (context.kind === "turn") {
+                if (context.model || context.turnId !== state.currentTurnId) state.currentModel = context.model ?? state.settingsModel;
                 state.executionTurnId = context.turnId;
                 if (state.quotaExceeded && Number(context.timestamp) > Number(state.quotaExceeded.timestamp)) {
                   state.quotaExceeded = null;
@@ -1350,6 +1446,7 @@ export class LocalCodexTokenTracker {
             }
             const taskStarted = parseLocalTaskStartedEvent(line);
             if (taskStarted) {
+              if (taskStarted.turnId && taskStarted.turnId !== state.executionTurnId) state.currentModel = state.settingsModel;
               state.executionTurnId = taskStarted.turnId;
               if (state.forked && !state.forkReady) {
                 const turnTimestamp = uuidV7Timestamp(taskStarted.turnId) ?? taskStarted.timestamp;
@@ -1429,9 +1526,11 @@ export class LocalCodexTokenTracker {
             if (!event) {
               // Tool calls/results and assistant progress keep a long-running
               // round live even when no new turn_context/token_count is emitted.
-              if (line.includes('"response_item"')) {
+              if (line.includes('"response_item"') || line.includes('"token_usage_record"') || line.includes('"item_completed"')) {
                 try {
                   const item = JSON.parse(line);
+                  const speedSample = turnSpeedSample(item);
+                  if (speedSample) this.observeTurnSpeedSample(state, speedSample);
                   const payload = item?.payload;
                   const executionActivity = payload?.type === "message" ? payload.role === "assistant"
                     : ["reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
@@ -1453,6 +1552,8 @@ export class LocalCodexTokenTracker {
             }
             if (event.totalTokens !== null) state.lastTotalTokens = event.totalTokens;
             const delta = totalChanged ? event.tokens : 0;
+            const previousCostEvent = state.lastCostEvent;
+            if (totalChanged) state.lastCostEvent = event;
             if (totalChanged) this.observeTurnCache(state, event);
             if (totalChanged) {
               const nextSessionTokens = (state.sessionTokens ?? 0) + event.tokens;
@@ -1494,7 +1595,8 @@ export class LocalCodexTokenTracker {
               : `${identityScope}:epoch:${state.totalEpoch}:total:${event.totalTokens}`;
             const modelProvider = state.currentProvider || state.fallbackProvider;
             const officialUsage = delta !== null && delta > 0 && this.officialModelProviders.has(modelProvider);
-            if (officialUsage) this.history?.recordToken(event, identity);
+            if (officialUsage) this.history?.recordToken(event, identity, estimateRequestCost(
+              { ...event, model: event.model ?? state.currentModel ?? state.settingsModel }, previousCostEvent, this.modelRates));
             if (officialUsage
               && Number.isSafeInteger(this.officialLifetimeTokens)
               && Number.isFinite(this.officialLifetimeCheckpointAt)
@@ -1682,7 +1784,9 @@ export function mergeOfficialLocalUsage(officialView, localView, now = new Date(
       ? localView.autoResumeTasks : {},
     currentThreadId: typeof localView?.currentThreadId === "string" ? localView.currentThreadId : null,
     currentTaskTokens: Number.isSafeInteger(localView?.currentTaskTokens) && localView.currentTaskTokens >= 0 ? localView.currentTaskTokens : null,
+    sessionCost: localView?.sessionCost ?? null,
     lastTurnTokens: Number.isSafeInteger(localView?.lastTurnTokens) && localView.lastTurnTokens >= 0 ? localView.lastTurnTokens : null,
+    lastTurnSpeed: localView?.lastTurnSpeed ?? null,
     lastTurnCacheHitRate: Number.isFinite(localView?.lastTurnCacheHitRate)
       ? Math.max(0, Math.min(100, localView.lastTurnCacheHitRate)) : null,
     currentStatus: SESSION_STATUS_VALUES.has(localView?.currentStatus) ? localView.currentStatus : null,
@@ -1784,6 +1888,7 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
     metrics.push({
       id,
       label: `${label}剩余`,
+      ...(id === "secondaryRemaining" ? { quotaCapacity: view?.quotaCapacity ?? null } : {}),
       display: `${label} ${remainingValue}`,
       detail: `${label}剩余：${remainingValue}`,
       value: remainingValue,
@@ -1884,6 +1989,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         display: `会话 ${currentSessionValue}`,
         detail: `当前会话累计 Token：${currentSessionValue}`,
         value: currentSessionValue,
+        sessionCost: ready ? view.sessionCost ?? null : null,
         defaultVisible: true,
       },
       {
@@ -1892,6 +1998,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         display: `上次回答 ${lastAnswerValue}`,
         detail: `上次回答消耗 Token：${lastAnswerValue}`,
         value: lastAnswerValue,
+        lastTurnSpeed: ready ? view.lastTurnSpeed ?? null : null,
         defaultVisible: false,
       },
       {
@@ -2806,6 +2913,7 @@ export class CombinedUsageClient {
 
   emit() {
     const officialView = mergeOfficialLocalUsage(this.officialView, this.localOfficialView, new Date());
+    officialView.quotaCapacity = this.history?.estimateQuota(this.officialView) ?? null;
     this.onUpdate({
       ...officialView,
       schemaVersion: 2,
@@ -2952,7 +3060,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.0" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.1" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

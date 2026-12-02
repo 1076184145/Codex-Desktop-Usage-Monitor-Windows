@@ -12,3 +12,25 @@ Thumbs.db
 .env.*
 config/providers/*.local.json
 config/providers/*.secret.json
+
+# Per-user credentials, settings, and usage records
+*.dpapi
+auth.json
+account.json
+provider.json
+*.local.json
+*.secret.json
+state.json
+auto-resume-state.json
+update-state.json
+ui-settings.json
+*-token-counter.json
+usage-history.json
+*.jsonl
+.codex/
+CodexUsageMonitor/
+runtime/
+updates/
+*-backup-*/
+backup/
+backups/

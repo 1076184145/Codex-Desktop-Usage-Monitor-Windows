@@ -11,6 +11,46 @@ let now=Date.now();
 const at=now-3600000;
 try {
   const filePath=path.join(temp,'history.json');
+  {
+    const capFile=path.join(temp,'capacity.json'), cap=new UsageHistory({filePath:capFile,now:()=>now});
+    const first=now-7200000, reset=Math.floor((now+2*86400000)/1000);
+    const view=(remaining,at=now,key='a'.repeat(64),ends=reset)=>({
+      windows:[{limitId:'codex',windowDurationMins:10080,remainingPercent:remaining,resetsAt:ends}],
+      quotaObservedAt:at,resumeAccountKey:key,resumeAccountSince:first-1,planType:'pro',
+    });
+    cap.recordQuota(view(5,first));
+    cap.recordToken({timestamp:first,tokens:555},'excluded-start',{microUsd:999});
+    cap.recordToken({timestamp:first+1000,tokens:350000},'request',{microUsd:350000});
+    cap.recordToken({timestamp:first+1000,tokens:350000},'request',{microUsd:350000});
+    cap.recordQuota(view(0,first+600000));
+    cap.recordToken({timestamp:first+700000,tokens:900000},'after-exhaustion',{microUsd:900000});
+    cap.recordQuota(view(0));
+    const expected={weeklyTokens:7000000,monthlyTokens:30000000,weeklyUsd:7,monthlyUsd:30,drop:5,usedDefault:false,previousWeek:false};
+    assert.deepEqual(cap.estimateQuota(view(0)),expected);
+    assert.equal(cap.estimateQuota({...view(0),windows:[{...view(0).windows[0],limitId:'spark'}]}),null);
+    assert.equal(cap.estimateQuota(view(0,now,'b'.repeat(64))),null,'no cross-account samples');
+    cap.flush(true);
+    const resumed=new UsageHistory({filePath:capFile,now:()=>now});
+    assert.deepEqual(resumed.estimateQuota(view(0)),expected);
+    assert.equal('scope' in resumed.snapshot().quotaSamples[0],false);
+    const legacy=JSON.parse(await fs.readFile(capFile,'utf8'));
+    delete legacy.quotaEvents;
+    legacy.quotaSamples.forEach(s=>delete s.scope);
+    await fs.writeFile(capFile,JSON.stringify(legacy));
+    const upgrade=new UsageHistory({filePath:capFile,now:()=>now});
+    assert.equal(upgrade.estimateQuota(view(0)),null,'unknown historical events cannot give a fake capacity');
+    assert.equal(upgrade.recordToken({timestamp:first+1000,tokens:350000},'request'),false);
+    assert.equal(upgrade.estimateQuota(view(0)).weeklyUsd,null,'missing prices must not turn into zero dollars');
+    upgrade.recordToken({timestamp:first+1000,tokens:350000},'request',{microUsd:350000});
+    assert.deepEqual(upgrade.estimateQuota(view(0)),expected,'backfill does not double count');
+    assert.equal(upgrade.estimateQuota({...view(0),resumeAccountSince:first+2000}),null);
+    const nextWeek=reset+7*86400;
+    const originalNow=now;
+    now=(reset+10)*1000;
+    cap.recordQuota(view(100,now,'a'.repeat(64),nextWeek));
+    assert.deepEqual(cap.estimateQuota(view(100,now,'a'.repeat(64),nextWeek)),{...expected,previousWeek:true});
+    now=originalNow;
+  }
   const store=new UsageHistory({filePath,now:()=>now});
   const event={timestamp:at,tokens:120,inputTokens:100,cachedInputTokens:70,outputTokens:20};
   assert.equal(store.recordToken(event,'turn:1'),true);

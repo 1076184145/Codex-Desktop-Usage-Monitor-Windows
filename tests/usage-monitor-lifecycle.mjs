@@ -283,7 +283,8 @@ try {
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-222px");
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
-  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [7, 6, 4, 8, 4]);
+  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [9, 8, 4, 8, 4]);
+  assert.equal(columns[1].querySelector('.usage-quota-row[data-period="month"] .usage-detail-value').textContent, "采样中");
   const tiboActivity = columns[2].querySelector(".usage-tibo-activity");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-label").textContent, "Tibo 最新动态");
   assert.equal(host.shadowRoot.querySelector(".usage-reset-method").textContent, "预告方式：发放重置卡");
@@ -304,6 +305,35 @@ try {
   assert.equal(columns[0].querySelector('[data-metric="cacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "95.3%");
   assert.equal(columns[0].querySelector('[data-metric="lastTurnCacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "上次回答缓存命中率");
   const previousVersionUsage = structuredClone(usage);
+  const priced = structuredClone(usage);
+  priced.sources.session.metrics.find(item => item.id === "currentTaskTokens").sessionCost = { usd: 0.122, partial: true, usedDefault: true };
+  priced.sources.session.metrics.find(item => item.id === "lastTurnTokens").lastTurnSpeed = { outputTokens: 452, durationMs: 10000, basis: "requests" };
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(priced);
+  const inlineCost = host.shadowRoot.querySelector('.usage-summary-item[data-metric="currentTaskTokens"] .usage-session-cost');
+  assert.equal(inlineCost.textContent, "~$0.12+");
+  assert.equal(host.shadowRoot.querySelector(".usage-session-cost-row .usage-detail-value").textContent, inlineCost.textContent);
+  assert.match(inlineCost.parentElement.title, /兜底费率/);
+  const inlineSpeed = inlineCost.nextElementSibling;
+  assert.equal(inlineSpeed.textContent, "45.2 t/s");
+  assert.match(inlineSpeed.title, /452 个输出 Token ÷ 10.000 秒/);
+  const speedRow = host.shadowRoot.querySelector(".usage-turn-speed-row");
+  assert.equal(speedRow.previousElementSibling.querySelector("input").dataset.metric, "lastTurnTokens");
+  assert.equal(speedRow.querySelector(".usage-detail-value").textContent, inlineSpeed.textContent);
+  priced.sources.official.metrics.find(m => m.id === "secondaryRemaining").quotaCapacity = {
+    weeklyTokens: 7000000, monthlyTokens: 30000000, weeklyUsd: 7, monthlyUsd: 30, drop: 5, usedDefault: false, previousWeek: false,
+  };
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(priced);
+  const weekPin = () => host.shadowRoot.querySelector('input[data-source="official"][data-metric="secondaryRemaining"]');
+  weekPin().click();
+  for (const [period, compact, expected] of [["week", "周", "700万/$7.00"], ["month", "月", "3000万/$30.00"]]) {
+    assert.equal(host.shadowRoot.querySelector('.usage-quota-summary[data-period="' + period + '"]').textContent, compact + "≈" + expected);
+    const row = host.shadowRoot.querySelector('.usage-quota-row[data-period="' + period + '"]');
+    assert.equal(row.querySelector(".usage-detail-value").textContent,
+      period === "month" ? "≈30,000,000 Token · $30.00" : "≈7,000,000 Token · $7.00");
+    assert.match(row.title, /5 个百分点/);
+  }
+  assert.match(host.shadowRoot.querySelector('.usage-quota-row[data-period="month"]').title, /30 ÷ 7/);
+  weekPin().click();
   previousVersionUsage.sources["quota-token"] = {
     id: "quota-token", accountType: "quota-token", status: "ready",
     metrics: [{ id: "wholeEstimateTokens", label: "推算 100% 周额度 Token", value: "≈4000万" }],
@@ -332,7 +362,9 @@ try {
   const unavailableSessionColumn = host.shadowRoot.querySelector('.usage-column[data-status="unavailable"]');
   assert.ok(unavailableSessionColumn);
   assert.equal(unavailableSessionColumn.querySelector(".usage-status").getAttribute("aria-label"), "暂无数据");
-  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), ["--", "--", "--", "--", "--", "--"]);
+  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), ["--", "--", "--", "--", "--", "--", "--", "--"]);
+  assert.equal(host.shadowRoot.querySelector(".usage-turn-speed"), null);
+  assert.equal(host.shadowRoot.querySelector(".usage-session-cost"), null);
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-status").getAttribute("aria-label")), ["正常", "正常", "正常", "请求中", "请求失败"]);
   const limitedUsage = structuredClone(usage);

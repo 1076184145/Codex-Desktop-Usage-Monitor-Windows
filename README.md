@@ -1,11 +1,13 @@
 # Codex Usage Monitor for Windows
 
-[![Latest Release](https://img.shields.io/github/v/release/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
-[![Windows CI](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/1076184145/Codex-Desktop-Usage-Monitor-Windows)](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+[![Windows CI](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml)
 
 **在 Windows 版 Codex 的输入框旁，看本周还剩多少额度、这次对话用了多少 Token。** 平时只占一条，默认显示「7 天剩余」和「当前会话累计 Token」。点开就能看重置时间、上次回答的缓存命中率，以及最近 30 天采集到的用量。
 
 本项目是非官方项目。订阅额度由 Codex 返回；社区重置预测单独展示，仅供参考。
+
+此 fork 基于原作者的 3.3.0，新增会话 API 估算金额、上一轮输出速度（Token/秒），以及周总额度和按 30 天折算的月总额度。额度估算使用本机采集的用量样本，金额按模型费率折算。开启自动更新后，监视器会从此 fork 的 Releases 下载新版本。[原作者仓库](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)
 
 ![Codex 输入区旁展开的监视面板，包含本会话、官方订阅和社区重置预测](docs/images/monitor-expanded.png)
 
@@ -26,7 +28,7 @@
 1. 在已登录的 Windows 版 Codex 中，复制下面这句话：
 
    ```text
-   请帮我安装 https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows 的最新正式版，按仓库 AGENTS.md 操作，验证桌面快捷方式，保留当前 Codex 会话。
+   请帮我安装 https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows 的最新正式版，按仓库 AGENTS.md 操作，验证桌面快捷方式，保留当前 Codex 会话。
    ```
 
 2. 安装完成后，**正常退出 Codex**。
@@ -54,7 +56,7 @@
 
 - [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
 - [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.0 新增展开面板中的用量图表，并适配窄窗口和矮窗口。可在设置中开启自动更新，更新监视器无需重启 Codex。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+- v3.3.0 新增展开面板中的用量图表，并适配窄窗口和矮窗口。可在设置中开启自动更新，更新监视器无需重启 Codex。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 
 <details>
 <summary>手动安装、API 配置与技术细节</summary>

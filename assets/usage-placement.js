@@ -186,7 +186,18 @@
       .some((rect) => rect && rect.width > 0 && rect.height > 0
         && rect.y < rowCenter + hostHeight / 2 && rect.bottom > rowCenter - hostHeight / 2
         && rect.x < rightBoundary && rect.right > placementX);
-    if (inlineInput) {
+    const bar = host.shadowRoot?.querySelector(".usage-summary");
+    const compactQuota = composerBox.width - 24 < 470;
+    if (host.dataset.quotaCompact !== String(compactQuota)) {
+      host.dataset.quotaCompact = String(compactQuota);
+      for (const label of bar?.querySelectorAll(".usage-quota-summary[data-compact-text]") || []) {
+        label.textContent = compactQuota ? label.dataset.compactText : label.dataset.fullText;
+      }
+    }
+    const values = bar?.querySelector(".usage-summary-items");
+    const quotaNeedsSpace = host.dataset.quotaSummary === "true" && values && composerBox.width - 24 > available
+      && values.scrollWidth + bar.offsetWidth - values.clientWidth > available + 1;
+    if (inlineInput || quotaNeedsSpace) {
       if (!reservedComposer) {
         reservedComposer = { node: composer,
           value: composer.style.getPropertyValue("padding-bottom"),
@@ -271,7 +282,7 @@
       ? Math.min(-16, rightEdgeShift)
       : Math.min(desiredLeftExtension, rightEdgeShift) - 16);
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
-    host.dataset.anchor = inlineInput ? "reserved-composer-row"
+    host.dataset.anchor = inlineInput || quotaNeedsSpace ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
     host.dataset.compact = String(available < 210);
     host.hidden = available < 104;

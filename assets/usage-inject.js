@@ -95,6 +95,21 @@
       : AUTO_RESUME_DEFAULT_MESSAGE;
   };
   const validStatus = (value) => ["loading", "ready", "stale", "unavailable", "error", "rate-limited"].includes(value) ? value : "unavailable";
+  const normalizeTurnSpeed = speed => {
+    if (!Number.isSafeInteger(speed?.outputTokens) || speed.outputTokens <= 0
+      || !Number.isSafeInteger(speed.durationMs) || speed.durationMs <= 0
+      || !["requests", "ttft", "turn"].includes(speed.basis)) return null;
+    return { outputTokens: speed.outputTokens, durationMs: speed.durationMs, basis: speed.basis };
+  };
+  const normalizeQuotaCapacity = value => {
+    if (!Number.isSafeInteger(value?.weeklyTokens) || value.weeklyTokens <= 0
+        || !Number.isSafeInteger(value.monthlyTokens) || value.monthlyTokens <= 0
+        || !Number.isFinite(value.drop) || value.drop < 1 || value.drop > 100) return null;
+    const price = n => Number.isFinite(n) && n >= 0 ? n : null;
+    return { weeklyTokens: value.weeklyTokens, monthlyTokens: value.monthlyTokens,
+      weeklyUsd: price(value.weeklyUsd), monthlyUsd: price(value.monthlyUsd), drop: value.drop,
+      previousWeek: value.previousWeek === true, usedDefault: value.usedDefault === true };
+  };
   const normalizeMetric = (item) => {
     if (!item || typeof item !== "object" || typeof item.id !== "string") return null;
     const id = item.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
@@ -105,6 +120,11 @@
       display: typeof item.display === "string" ? item.display.slice(0, 48) : "--",
       detail: typeof item.detail === "string" ? item.detail.slice(0, 96) : null,
       value: typeof item.value === "string" ? item.value.slice(0, 48) : null,
+      lastTurnSpeed: id === "lastTurnTokens" ? normalizeTurnSpeed(item.lastTurnSpeed) : null,
+      quotaCapacity: id === "secondaryRemaining" ? normalizeQuotaCapacity(item.quotaCapacity) : null,
+      sessionCost: id === "currentTaskTokens" && Number.isFinite(item.sessionCost?.usd) && item.sessionCost.usd >= 0
+        ? { usd: item.sessionCost.usd, usedDefault: item.sessionCost.usedDefault === true, partial: item.sessionCost.partial === true }
+        : null,
       statusCode: ["running", "completed", "quota-paused", "paused"].includes(item.statusCode) ? item.statusCode : null,
       durationMs: finiteNumber(item.durationMs) && Number(item.durationMs) >= 0 ? Number(item.durationMs) : null,
       estimated: item.estimated === true,
@@ -461,6 +481,7 @@
         display: `${compactLabel} ${remainingValue}`,
         value: remainingValue,
         resetsAt: metric.resetsAt,
+        quotaCapacity: metric.quotaCapacity,
         defaultVisible,
       });
     }
@@ -559,6 +580,16 @@
     }
     .usage-summary-items { display: flex; align-items: center; min-width: 0; max-width: 100%; height: 100%; gap: 0; overflow: hidden; line-height: 1; }
     .usage-summary-item { position: relative; display: inline-flex; align-items: center; min-width: 0; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .usage-session-cost, .usage-turn-speed { margin-inline-start: .4em; flex: none; white-space: nowrap; }
+    .usage-quota-summary { margin-inline-start: .55em; flex: none; white-space: nowrap; }
+    :host([data-quota-summary="true"]) .usage-summary-items { overflow-x: auto; scrollbar-width: none; }
+    :host([data-quota-summary="true"]) .usage-summary-item { flex-shrink: 0; }
+    :host([data-quota-summary="true"][data-quota-compact="true"]) .usage-summary { padding-inline: 4px; font-size: min(var(--usage-font-size, 11px), 11px); }
+    :host([data-quota-compact="true"]) .usage-quota-summary { margin-inline-start: .3em; }
+    :host([data-quota-summary="true"][data-quota-compact="true"]) .usage-summary-item + .usage-summary-item { padding-left: 6px; }
+    :host([data-quota-summary="true"][data-quota-compact="true"]) .usage-summary-item + .usage-summary-item::before { left: 2px; }
+    .usage-quota-row.usage-detail-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 6px; padding-block: 3px; }
+    .usage-quota-row .usage-detail-value { max-width: 100%; margin-inline-start: auto; }
     .usage-summary-auto-resume { gap: 5px; overflow: visible; }
     :host([data-minimal="true"]) .usage-summary-auto-resume { gap: 0; }
     .usage-summary-toggle { flex: 0 0 24px; }
@@ -787,6 +818,7 @@
     .usage-detail-select input:disabled { cursor: default; }
     .usage-detail-select:has(input:disabled) { opacity: .45; cursor: default; }
     .usage-detail-label { min-width: 0; color: inherit; font-weight: 650; }
+    .usage-session-cost-row .usage-detail-label, .usage-turn-speed-row .usage-detail-label { padding-inline-start: 19px; }
     .usage-detail-value { max-width: 138px; overflow: hidden; color: inherit; font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .usage-detail-reset { font-weight: 500; opacity: .58; }
     :host([data-wrapped-columns="true"]) .usage-column-heading,
@@ -1004,6 +1036,40 @@
   const selectedMetricLimit = (settings) => settings?.minimalMode
     ? MAX_MINIMAL_SELECTED_METRICS
     : MAX_SELECTED_METRICS;
+
+  const sessionCostText = cost => cost ? "~$" + cost.usd.toFixed(2) + (cost.partial ? "+" : "") : "--";
+  const quotaNumber = {
+    zh: new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 2 }),
+    en: new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }),
+  };
+  const narrowQuotaNumber = {
+    zh: new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }),
+    en: new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }),
+  };
+  function quotaPeriod(estimate, monthly, t) {
+    const label = t(monthly ? "quotaMonth" : "quotaWeek"), short = t(monthly ? "quotaMonthShort" : "quotaWeekShort");
+    if (!estimate) return { label, short, value: t("quotaSampling"), hint: t("quotaWaiting") };
+    const tokens = monthly ? estimate.monthlyTokens : estimate.weeklyTokens;
+    const usd = monthly ? estimate.monthlyUsd : estimate.weeklyUsd;
+    const money = usd === null ? "--" : "$" + usd.toFixed(2);
+    const exact = tokens.toLocaleString(t.language === "en" ? "en-US" : "zh-CN");
+    const hint = [t("quotaHint", { tokens: exact,
+      usd: money, drop: Number(estimate.drop.toFixed(2)) }), monthly && t("quotaMonthHint"), estimate.previousWeek && t("quotaPrevious"),
+      estimate.usedDefault && t("sessionCostDefault"), usd === null && t("quotaUnpriced")].filter(Boolean).join(" ");
+    return { label, short, value: quotaNumber[t.language].format(tokens) + "/" + money,
+      compact: narrowQuotaNumber[t.language].format(tokens) + "/" + (usd !== null && usd >= 10 ? "$" + Math.round(usd) : money),
+      detail: "≈" + exact + (t.language === "en" ? " tokens · " : " Token · ") + money, hint };
+  }
+  const turnSpeedText = speed => speed ? (speed.outputTokens * 1000 / speed.durationMs).toFixed(1) + " t/s" : "--";
+  const turnSpeedHint = (speed, t) => speed
+    ? t("speedMath", { tokens: speed.outputTokens, seconds: (speed.durationMs / 1000).toFixed(3) })
+      + " " + t({ requests: "speedRequests", ttft: "speedTtft", turn: "speedTurn" }[speed.basis])
+    : t("speedUnavailable");
+  const sessionCostHint = (cost, t) => [
+    t(cost ? "sessionCostHint" : "sessionCostUnavailable"),
+    cost?.usedDefault && t("sessionCostDefault"),
+    cost?.partial && t("sessionCostPartial"),
+  ].filter(Boolean).join(" ");
 
   const executionTimeDisplay = (metric, t, now = Date.now()) => {
     if (!finiteNumber(metric?.durationMs)) return "--";
@@ -1344,7 +1410,11 @@
     const refreshRing = shadow.querySelector(".usage-refresh-ring");
     if (refreshRing) refreshRing.hidden = !settings.countdownVisualization;
     const summaryRoot = shadow.querySelector(".usage-summary-items");
+    host.dataset.quotaSummary = String(selected.some(({ source, metric }) => source.id === "official" && metric.id === "secondaryRemaining" && metric.value !== "--"));
     if (summaryRoot) {
+      const speed = usage.sources.session?.metrics.find(metric => metric.id === "lastTurnTokens")?.lastTurnSpeed;
+      const speedAnchor = selected.some(({ source, metric }) => source.id === "session" && metric.id === "currentTaskTokens")
+        ? "currentTaskTokens" : "lastTurnTokens";
       const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
       summaryRoot.replaceChildren(...items.map(({ source, metric }) => {
         const item = document.createElement("span");
@@ -1372,6 +1442,40 @@
           item.dataset.source = source.id;
           item.dataset.metric = metric.id;
           item.title = `${source.label} · ${metric.label}：${metric.value || "--"}`;
+          if (source.id === "session" && metric.id === "currentTaskTokens" && metric.sessionCost) {
+            const amount = document.createElement("span");
+            amount.className = "usage-session-cost";
+            amount.textContent = sessionCostText(metric.sessionCost);
+            item.append(amount);
+            item.title += " · " + t("sessionCost") + " " + amount.textContent + " — " + sessionCostHint(metric.sessionCost, t);
+          }
+          if (speed && source.id === "session" && metric.id === speedAnchor) {
+            const value = document.createElement("span");
+            value.className = "usage-turn-speed";
+            value.textContent = turnSpeedText(speed);
+            value.title = t("lastTurnSpeed") + " · " + turnSpeedHint(speed, t);
+            item.append(value);
+            item.title += " · " + value.title;
+          }
+          if (source?.id === "official" && metric.id === "secondaryRemaining" && metric.quotaCapacity) {
+            for (const monthly of [false, true]) {
+              const quota = quotaPeriod(metric.quotaCapacity, monthly, t);
+              const value = document.createElement("span");
+              value.className = "usage-quota-summary";
+              value.dataset.period = monthly ? "month" : "week";
+              value.dataset.fullText = quota.short + "≈" + quota.value;
+              value.dataset.compactText = quota.short + "≈" + quota.compact;
+              value.textContent = host.dataset.quotaCompact === "true" ? value.dataset.compactText : value.dataset.fullText;
+              value.title = quota.label + " · " + quota.hint;
+              item.append(value);
+            }
+          } else if (source?.id === "official" && metric.id === "secondaryRemaining" && metric.value !== "--") {
+            const pending = document.createElement("span");
+            pending.className = "usage-quota-summary";
+            pending.textContent = t("quotaSamplingShort");
+            pending.title = t("quotaWaiting");
+            item.append(pending);
+          }
         }
         return item;
       }));
@@ -1534,6 +1638,36 @@
             metricValueNode.title = metric.detail || metricValueNode.textContent;
             row.append(select, metricValueNode);
             children.push(row);
+            if (source.id === "official" && metric.id === "secondaryRemaining") {
+              for (const monthly of [false, true]) {
+                const quota = quotaPeriod(metric.quotaCapacity, monthly, t);
+                const detail = document.createElement("div");
+                detail.className = "usage-detail-row usage-quota-row";
+                detail.dataset.period = monthly ? "month" : "week";
+                const label = document.createElement("span"), value = document.createElement("span");
+                label.className = "usage-detail-label";
+                label.textContent = quota.label;
+                value.className = "usage-detail-value";
+                value.textContent = quota.detail ?? quota.value;
+                detail.title = quota.hint;
+                detail.append(label, value);
+                children.push(detail);
+              }
+            }
+            if (source.id === "session" && ["currentTaskTokens", "lastTurnTokens"].includes(metric.id)) {
+              const isSpeed = metric.id === "lastTurnTokens";
+              const detail = document.createElement("div");
+              detail.className = "usage-detail-row " + (isSpeed ? "usage-turn-speed-row" : "usage-session-cost-row");
+              const name = document.createElement("span");
+              name.className = "usage-detail-label";
+              name.textContent = t(isSpeed ? "lastTurnSpeed" : "sessionCost");
+              const value = document.createElement("span");
+              value.className = "usage-detail-value";
+              value.textContent = isSpeed ? turnSpeedText(metric.lastTurnSpeed) : sessionCostText(metric.sessionCost);
+              detail.title = isSpeed ? turnSpeedHint(metric.lastTurnSpeed, t) : sessionCostHint(metric.sessionCost, t);
+              detail.append(name, value);
+              children.push(detail);
+            }
           }
           rows.replaceChildren(...children);
           return rows;

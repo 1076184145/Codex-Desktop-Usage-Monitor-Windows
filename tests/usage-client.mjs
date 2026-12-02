@@ -42,6 +42,7 @@ import {
   validateApiProviderConfig,
 } from "../scripts/usage-client.mjs";
 import { localTokenNextScanDelay } from "../scripts/usage/scheduling.mjs";
+import { loadModelRates } from "../scripts/usage/session-cost.mjs";
 
 assert.equal(localTokenNextScanDelay({ now: 20000, lastActivityAt: 10000, activeScanMs: 2000, idleScanMs: 12000, activeWindowMs: 15000 }), 2000);
 assert.equal(localTokenNextScanDelay({ now: 30001, lastActivityAt: 10000, activeScanMs: 2000, idleScanMs: 12000, activeWindowMs: 15000 }), 12000);
@@ -1359,6 +1360,150 @@ try {
   assert.equal(completionOnly.lastTurnCacheHitRate, 50);
 } finally {
   rmSync(cacheTrackerRoot, { recursive: true, force: true });
+}
+
+const costTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-session-cost-test-"));
+try {
+  const clock = localNoonTimestamp();
+  const threadId = uuidAt(clock - 5000, 451);
+  const turnId = uuidAt(clock - 4000, 452);
+  const file = path.join(costTrackerRoot, "rollout-" + threadId + ".jsonl");
+  const ratesFile = path.join(costTrackerRoot, "rates.json");
+  writeFileSync(ratesFile, JSON.stringify({
+    default: { input: 3, cachedInput: 1, output: 15 },
+    models: { alpha: { input: 8, cachedInput: 0.4, output: 40 }, beta: { input: 2, cachedInput: 0.1, output: 10 } },
+  }));
+  const tracker = new LocalCodexTokenTracker({
+    sessionRoot: costTrackerRoot, counterPath: null, modelRates: loadModelRates(ratesFile), now: () => clock,
+  });
+  const add = (timestamp, type, payload) => appendFileSync(file, JSON.stringify({
+    timestamp: new Date(timestamp).toISOString(), type, payload,
+  }) + "\n");
+  add(clock - 5000, "session_meta", { id: threadId, model: "beta" });
+  add(clock - 4000, "turn_context", { turn_id: turnId, model: "alpha-2026-11-01" });
+  const request = { total_tokens: 12000, input_tokens: 10000, cached_input_tokens: 5000, output_tokens: 2000, reasoning_output_tokens: 500 };
+  const first = { type: "token_count", info: { last_token_usage: request, total_token_usage: request } };
+  add(clock - 3000, "event_msg", first);
+  add(clock - 2999, "event_msg", first);
+  tracker.setCurrentThreadId(threadId);
+  const readCost = async () => {
+    const view = await tracker.refresh();
+    const merged = mergeOfficialLocalUsage({}, view);
+    return toSessionUsageSource(merged).metrics.find(metric => metric.id === "currentTaskTokens").sessionCost;
+  };
+  assert.deepEqual(await readCost(), { usd: 0.122, usedDefault: false, partial: false });
+  add(clock - 2000, "event_msg", { type: "thread_settings_applied", thread_settings: { model: "beta" } });
+  // A cumulative difference can recover missing request categories after a model switch.
+  add(clock - 1900, "event_msg", { type: "token_count", info: {
+    last_token_usage: { total_tokens: 12000 },
+    total_token_usage: { total_tokens: 24000, input_tokens: 20000, cached_input_tokens: 10000, output_tokens: 4000 },
+  } });
+  assert.deepEqual(await readCost(), { usd: 0.1525, usedDefault: false, partial: false });
+  // Request model overrides turn/settings. A reset starts a new counter epoch.
+  add(clock - 1800, "event_msg", { type: "token_count", info: {
+    model: "unlisted", last_token_usage: request, total_token_usage: request,
+  } });
+  assert.deepEqual(await readCost(), { usd: 0.2025, usedDefault: true, partial: false });
+  add(clock - 1700, "event_msg", { type: "token_count", info: {
+    last_token_usage: { total_tokens: 99 }, total_token_usage: { total_tokens: 12099 },
+  } });
+  assert.deepEqual(await readCost(), { usd: 0.2025, usedDefault: true, partial: true });
+  assert.equal(tracker.getThreadView(uuidAt(clock, 453)).sessionCost, null);
+  const restarted = new LocalCodexTokenTracker({ sessionRoot: costTrackerRoot, counterPath: null, modelRates: loadModelRates(ratesFile), now: () => clock });
+  restarted.setCurrentThreadId(threadId);
+  assert.deepEqual((await restarted.refresh()).sessionCost, await readCost());
+} finally {
+  rmSync(costTrackerRoot, { recursive: true, force: true });
+}
+
+const speedRoot = mkdtempSync(path.join(os.tmpdir(), "codex-turn-speed-"));
+try {
+  const origin = localNoonTimestamp();
+  const thread = uuidAt(origin - 5000, 461), foreign = uuidAt(origin - 6000, 462);
+  const file = path.join(speedRoot, "rollout-" + thread + ".jsonl");
+  const tracker = new LocalCodexTokenTracker({ sessionRoot: speedRoot, counterPath: null, now: () => origin + 200000 });
+  let turn, base;
+  const log = (ms, type, payload) => appendFileSync(file, JSON.stringify({ timestamp: new Date(base + ms).toISOString(), type, payload }) + "\n");
+  const begin = ms => {
+    base = origin + ms;
+    turn = uuidAt(base, ms);
+    log(0, "event_msg", { type: "task_started", turn_id: turn });
+    log(1, "turn_context", { turn_id: turn });
+  };
+  const usage = (ms, total, output, requestId, owner = thread) => log(ms, "token_usage_record", {
+    thread_id: owner, turn_id: turn, response_id: requestId, usage: { output_tokens: output },
+    turn_token_usage: { output_tokens: total },
+  });
+  const item = (kind, start, end, phase) => log(end, "event_msg", { type: "item_completed", turn_id: turn, thread_id: thread,
+    started_at_ms: base + start, completed_at_ms: base + end, item: { type: kind, phase } });
+  const tokens = (ms, output) => log(ms, "event_msg", { type: "token_count", info: {
+    last_token_usage: { total_tokens: 1000 + output, input_tokens: 1000, output_tokens: output, reasoning_output_tokens: 10 },
+    total_token_usage: { total_tokens: base - origin + ms + 1000 },
+  } });
+  const finish = (ms, ttft) => log(ms, "event_msg", { type: "task_complete", turn_id: turn, time_to_first_token_ms: ttft });
+  const speed = async () => {
+    const view = await tracker.refresh();
+    const projected = toSessionUsageSource(mergeOfficialLocalUsage({}, view)).metrics.find(m => m.id === "lastTurnTokens");
+    assert.deepEqual(projected.lastTurnSpeed, view.lastTurnSpeed);
+    return view.lastTurnSpeed;
+  };
+  begin(0);
+  usage(6000, 160, 160, "first");
+  usage(6010, 160, 160, "first");
+  tokens(6200, 160);
+  item("CommandExecution", 6000, 20000);
+  item("AgentMessage", 20000, 26000, "final_answer");
+  usage(26500, 452, 292, "second");
+  usage(26700, 9000, 9000, "other-thread", foreign);
+  tokens(26900, 292);
+  finish(30000, 2000);
+  tracker.setCurrentThreadId(thread);
+  assert.deepEqual(await speed(), { outputTokens: 452, durationMs: 10000, basis: "requests", tps: 45.2 });
+  begin(40000);
+  assert.equal((await speed()).tps, 45.2, "hold the last completed answer while a new one is running");
+  item("CommandExecution", 4000, 8000);
+  item("McpToolCall", 6500, 9000);
+  log(7000, "response_item", { type: "custom_tool_call", call_id: "paired" });
+  log(10000, "response_item", { type: "custom_tool_call_output", call_id: "paired" });
+  item("AgentMessage", 17000, 18000, "final_answer");
+  tokens(19000, 452);
+  finish(20000, 2000);
+  assert.deepEqual(await speed(), { outputTokens: 452, durationMs: 10000, basis: "ttft", tps: 45.2 });
+  begin(70000);
+  tokens(19000, 452);
+  finish(20000);
+  assert.deepEqual(await speed(), { outputTokens: 452, durationMs: 20000, basis: "turn", tps: 22.6 });
+  begin(100000);
+  item("Reasoning", 1000, 3000);
+  item("CommandExecution", 1500, 2500);
+  item("AgentMessage", 4000, 6000, "final_answer");
+  usage(6200, 200, 200, "with-reasoning");
+  finish(8000, 4000);
+  assert.deepEqual(await speed(), { outputTokens: 200, durationMs: 4000, basis: "requests", tps: 50 });
+  begin(120000);
+  tokens(500, 452);
+  finish(1000, 5000);
+  assert.equal((await speed()).basis, "turn", "unusable TTFT falls back to a positive full-turn duration");
+  assert.equal(tracker.getThreadView(foreign).lastTurnSpeed, null);
+  begin(130000);
+  tokens(2, 400);
+  log(3, "event_msg", { type: "task_complete", turn_id: turn, duration_ms: 0 });
+  assert.equal(await speed(), null);
+  begin(140000);
+  tokens(500, 0);
+  finish(1000, 200);
+  assert.equal(await speed(), null, "zero output is unavailable, never an infinite rate");
+  base = origin + 150000;
+  turn = uuidAt(base, 469);
+  log(0, "event_msg", { type: "task_started", turn_id: turn });
+  log(4500, "event_msg", { type: "token_count", info: {
+    last_token_usage: { total_tokens: 500 }, total_token_usage: { total_tokens: 500, output_tokens: 130 },
+  } });
+  finish(5000);
+  assert.deepEqual(await speed(), { outputTokens: 130, durationMs: 5000, basis: "turn", tps: 26 },
+    "legacy turn with no turn_context can recover its output count from a matching cumulative delta");
+} finally {
+  rmSync(speedRoot, { recursive: true, force: true });
 }
 
 const lifetimeTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-official-lifetime-test-"));

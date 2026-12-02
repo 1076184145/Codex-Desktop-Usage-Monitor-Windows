@@ -74,7 +74,7 @@ exit 0
       const digest = crypto.createHash("sha256").update(bytes).digest("hex");
       const release = { tag_name: `v${version}`, assets: [{
         name: `codex-usage-monitor-windows-${version}.zip`, size: bytes.length, digest: `sha256:${digest}`,
-        browser_download_url: `https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/download/v${version}/codex-usage-monitor-windows-${version}.zip`,
+        browser_download_url: `https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/releases/download/v${version}/codex-usage-monitor-windows-${version}.zip`,
       }] };
       const parentCode = `import {createAutoUpdater} from ${JSON.stringify(updaterUrl)};
 const updater = createAutoUpdater({root:${JSON.stringify(fixture)}, port:9335,

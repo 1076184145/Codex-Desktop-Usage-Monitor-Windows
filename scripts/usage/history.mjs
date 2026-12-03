@@ -13,8 +13,12 @@ const CAPACITY_ERROR = "历史记录已达容量上限，部分新增 Token 暂�
 const validCount = (v) => Number.isSafeInteger(v) && v >= 0;
 const percent = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
 const validPrice = v => Number.isFinite(v) && v >= 0;
-const quotaScope = view => /^[a-f0-9]{64}$/.test(view?.resumeAccountKey || "")
-  ? createHash("sha256").update(view.resumeAccountKey + "/" + (view.planType || "")).digest("hex").slice(0, 32) : null;
+const quotaScope = (view, key = view?.quotaAccountKey ?? view?.resumeAccountKey) => /^[a-f0-9]{64}$/.test(key || "")
+  ? createHash("sha256").update(key + "/" + (view.planType || "")).digest("hex").slice(0, 32) : null;
+// The same server-side reset can be reported a second earlier or later from poll to poll.
+const resetToleranceSec = 2;
+const sameWeeklyReset = (a, b) => Number.isSafeInteger(a) && Number.isSafeInteger(b)
+  && Math.abs(a - b) <= resetToleranceSec;
 
 export function quotaWindowId(minutes) {
   if (minutes === 300) return "primaryRemaining";
@@ -157,6 +161,20 @@ export class UsageHistory {
       secondaryResetsAt: Number.isFinite(secondary?.resetsAt) ? secondary.resetsAt : null,
     };
     if (sample.primaryRemaining === null && sample.secondaryRemaining === null) return;
+    // Upgrade only the uninterrupted tail attributable to the currently verified login.
+    // Older login generations cannot be identified from their timestamps or quota values.
+    if (view.quotaAccountKey && previous?.scope && previous.scope !== sample.scope
+        && previous.scope === quotaScope(view, view.resumeAccountKey ?? null)
+        && Number.isFinite(view.resumeAccountSince) && sample.secondaryRemaining !== null) {
+      const oldScope = previous.scope;
+      for (let i = this.quotaSamples.length - 1; i >= 0; i--) {
+        const old = this.quotaSamples[i];
+        if (old.scope !== oldScope || old.at < view.resumeAccountSince
+            || !sameWeeklyReset(old.secondaryResetsAt, sample.secondaryResetsAt)) break;
+        old.scope = sample.scope;
+        this.dirty = true;
+      }
+    }
     const keys = ["scope", "primaryRemaining", "secondaryRemaining", "primaryResetsAt", "secondaryResetsAt"];
     if (previous && keys.every(k => previous[k] === sample[k]) && at-previous.at < 300000) return;
     this.quotaSamples.push(sample);
@@ -181,20 +199,20 @@ export class UsageHistory {
     const scope = quotaScope(view);
     const week = view?.windows?.find(w => (!w.limitId || w.limitId === "codex") && quotaWindowId(w.windowDurationMins) === "secondaryRemaining");
     const now = this.now(), reset = week?.resetsAt, weekMs = week?.windowDurationMins * 60000;
-    if (!scope || !Number.isSafeInteger(reset) || now >= reset * 1000 || now < reset * 1000 - weekMs
+    if (!scope || !Number.isSafeInteger(reset) || now >= reset * 1000 || now < (reset - resetToleranceSec) * 1000 - weekMs
         || percent(week.remainingPercent) === null || this.error === CAPACITY_ERROR) return null;
     // Split at resets, account changes and manual refills. Stop at the first observation
     // of each decrease so continued use after a window is exhausted cannot inflate its estimate.
     let segment = [], previousWeek = [];
     for (const sample of this.quotaSamples) {
-      const legacy = !sample.scope && sample.secondaryResetsAt === reset && Number.isFinite(view.resumeAccountSince)
+      const legacy = !view.quotaAccountKey && !sample.scope && sameWeeklyReset(sample.secondaryResetsAt, reset) && Number.isFinite(view.resumeAccountSince)
         && sample.at >= view.resumeAccountSince;
       if (sample.scope !== scope && !legacy) { segment = []; previousWeek = []; continue; }
       const end = sample.secondaryResetsAt;
-      if (!Number.isFinite(end) || end > reset || end * 1000 < now - weekMs || sample.secondaryRemaining === null
-          || sample.at < end * 1000 - weekMs || sample.at >= end * 1000 || sample.at > now) continue;
+      if (!Number.isFinite(end) || end > reset + resetToleranceSec || end * 1000 < now - weekMs || sample.secondaryRemaining === null
+          || sample.at < (end - resetToleranceSec) * 1000 - weekMs || sample.at >= end * 1000 || sample.at > now) continue;
       const last = segment.at(-1);
-      if (last && end !== last.secondaryResetsAt) {
+      if (last && !sameWeeklyReset(end, segment[0].secondaryResetsAt)) {
         if (last.secondaryResetsAt < reset) previousWeek = segment;
         segment = [];
       } else if (last && sample.secondaryRemaining > last.secondaryRemaining) segment = [];
@@ -204,7 +222,7 @@ export class UsageHistory {
       if (observations.length < 2) continue;
       const last = observations.at(-1);
       const end = observations.find(s => s.secondaryRemaining === last.secondaryRemaining);
-      const older = end.secondaryResetsAt !== reset;
+      const older = !sameWeeklyReset(end.secondaryResetsAt, reset);
       if (older && !observations.every(s => s.scope === scope)) continue;
       let first = observations[0];
       if (first.secondaryRemaining - end.secondaryRemaining < 1) continue;

@@ -564,6 +564,15 @@ function resumeAccountKey(accountResponse, revision) {
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
+// The sampling ledger follows the subscription across credential refreshes. The
+// separate recovery key continues to govern permission to resume a conversation.
+function quotaAccountKey(response) {
+  if (!["chatgpt", "chatgptauthtokens"].includes(String(response?.account?.type ?? "").toLowerCase())) return null;
+  const user = response.userId, workspace = response.workspaceRouting?.chatgptAccountId;
+  if (typeof user !== "string" || !user.trim() || typeof workspace !== "string" || !workspace.trim()) return null;
+  return createHash("sha256").update(JSON.stringify(["quota-account-v1", user.trim(), workspace.trim()])).digest("hex");
+}
+
 function firstLoginBoundary(revision, observedAt) {
   // Metadata is dev:ino:size:mtimeNs:ctimeNs. With no local marker, only
   // events observed after the first confirmed account read can be attributed.
@@ -3193,8 +3202,8 @@ export class UsageClient {
   }
 
   emit(view) {
-    this.view = view;
-    this.onUpdate(view);
+    this.view = { ...view, quotaAccountKey: quotaAccountKey(this.accountSnapshot) };
+    this.onUpdate(this.view);
   }
 
   clearAccountUsage() {

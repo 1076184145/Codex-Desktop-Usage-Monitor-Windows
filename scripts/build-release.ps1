@@ -2,7 +2,8 @@
 param(
   [string]$OutputDirectory,
   [string]$ManifestPath,
-  [switch]$SkipTests
+  [switch]$SkipTests,
+  [switch]$RuntimeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,9 @@ $manifestPath = if ($ManifestPath) { [IO.Path]::GetFullPath($ManifestPath) } els
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $files = @()
 foreach ($item in $manifest) { $files += [string]$item }
+if ($RuntimeOnly) {
+  $files = @($files | Where-Object { $_ -notmatch '^tests[\\/]' })
+}
 if (-not $files.Count) { throw 'Package manifest is empty.' }
 $rootPrefix = [IO.Path]::GetFullPath($root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 $seenFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -46,6 +50,11 @@ try {
     $destination = Join-Path $packageRoot $relative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
     Copy-Item -LiteralPath $source -Destination $destination
+  }
+  if ($RuntimeOnly) {
+    $packagedManifest = Join-Path $packageRoot 'config\package-files.json'
+    $json = ConvertTo-Json -InputObject @($files)
+    [IO.File]::WriteAllText($packagedManifest, $json, [Text.UTF8Encoding]::new($false))
   }
   if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force }
   Compress-Archive -LiteralPath $packageRoot -DestinationPath $archivePath -CompressionLevel Optimal

@@ -66,7 +66,7 @@
 
 - [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
 - [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.3 合入了额度历史压缩与桌面续跑修复。此前安装原作者版本的用户，可下载本仓库的 Windows 安装包，解压并运行 `install.ps1` 切换到定制版。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+- v3.3.4 支持 GPT-6.3 Astra 计价。周余量重置或提前回升后，监视条从本轮重新估算，展开面板保留一轮参考值。此前安装原作者版本的用户，可下载本仓库的 Windows 安装包，解压并运行 `install.ps1` 切换到定制版。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/1076184145/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 
 <details>
 <summary>手动安装、API 配置与技术细节</summary>

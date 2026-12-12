@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
-  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -26,6 +25,8 @@ import {
 
 const DEFAULT_REFRESH_MS = 60000;
 const LOCAL_TOKEN_COUNTER_SCHEMA_VERSION = 8;
+// Large or long-offline sessions fall back to replaying logs on provider resolution.
+const MAX_UNCLASSIFIED_EVENTS = 32768;
 const LOCAL_TOKEN_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"', "utf8");
 const TURN_CONTEXT_MARKER = Buffer.from('"turn_context"', "utf8");
@@ -34,6 +35,8 @@ const SESSION_META_MARKER = Buffer.from('"session_meta"', "utf8");
 const CONTEXT_COMPACTED_MARKER = Buffer.from('"type":"compacted"', "utf8");
 const TASK_COMPLETE_MARKER = Buffer.from('"task_complete"', "utf8");
 const TASK_STARTED_MARKER = Buffer.from('"task_started"', "utf8");
+// In very short replies a single buffered chunk and protocol tokens dominate the estimate.
+const MIN_ANSWER_SAMPLE_MS = 1000;
 const RESPONSE_ITEM_MARKER = Buffer.from('"response_item"', "utf8");
 const RESPONSE_USAGE_MARKER = Buffer.from('"token_usage_record"', "utf8");
 const ITEM_COMPLETE_MARKER = Buffer.from('"item_completed"', "utf8");
@@ -263,7 +266,7 @@ function normalizeWindow(window, snapshot, position) {
   const usedPercent = clampPercent(window.usedPercent);
   if (usedPercent === null) return null;
   const duration = Number.isFinite(Number(window.windowDurationMins)) ? Number(window.windowDurationMins) : null;
-  const resetsAt = Number.isFinite(Number(window.resetsAt)) ? Number(window.resetsAt) : null;
+  const resetsAt = readTokenField(window, "resetsAt") || null;
   return {
     label: labelWindow(duration),
     remainingPercent: 100 - usedPercent,
@@ -289,10 +292,10 @@ function localDateKey(now) {
   return `${year}-${month}-${day}`;
 }
 
-function readTokenField(value, camelCase, snakeCase) {
-  const raw = value?.[camelCase] ?? value?.[snakeCase];
-  if (typeof raw !== "number" && !(typeof raw === "string" && raw.trim())) return null;
-  const number = Number(raw);
+function readTokenField(value, camelCase, snakeCase = camelCase) {
+  const field = value?.[camelCase] ?? value?.[snakeCase];
+  if (typeof field !== "number" && !(typeof field === "string" && field.trim())) return null;
+  const number = Number(field);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
@@ -322,10 +325,6 @@ export function sessionTokenDelta(current, previous) {
   if (!Number.isSafeInteger(current) || current < 0) return null;
   if (!Number.isSafeInteger(previous) || previous < 0 || current < previous) return current;
   return current - previous;
-}
-
-function turnTokenDelta(current, previous) {
-  return sessionTokenDelta(current, previous);
 }
 
 function uuidV7Timestamp(value) {
@@ -427,7 +426,10 @@ export function parseUsageLimitResetAt(message, observedAt = Date.now()) {
 }
 
 export function parseLocalQuotaExceededEvent(line) {
-  const complete = parseLocalTaskCompleteEvent(line);
+  return quotaExceededFromCompletion(parseLocalTaskCompleteEvent(line));
+}
+
+function quotaExceededFromCompletion(complete) {
   if (!complete || complete.errorInfo !== "usage_limit_exceeded") return null;
   const resetAt = parseUsageLimitResetAt(complete.errorMessage, complete.timestamp);
   return {
@@ -456,9 +458,22 @@ export function parseLocalTaskCompleteEvent(line) {
     ...(Number.isSafeInteger(ttftMs) && ttftMs >= 0 && { ttftMs }),
     ...(Number.isSafeInteger(reportedStartAt) && reportedStartAt > 0 && reportedStartAt < timestamp && { reportedStartAt }),
     durationMs: Number.isSafeInteger(payload?.duration_ms) && payload.duration_ms >= 0 ? payload.duration_ms : null,
+    firstTokenMs: Number.isSafeInteger(ttftMs) && ttftMs >= 0 ? ttftMs : null,
+    failed: payload.error != null,
     errorInfo: typeof payload?.error?.codex_error_info === "string" ? payload.error.codex_error_info : null,
     errorMessage: typeof payload?.error?.message === "string" ? payload.error.message : null,
   };
+}
+
+function parseAgentMessageTiming(row) {
+  const p = row?.payload;
+  if (row?.type !== "event_msg" || p?.type !== "item_completed"
+    || p.item?.type !== "AgentMessage" || !["commentary", "final_answer"].includes(p.item.phase)) return null;
+  const turnId = normalizeLocalId(p.turn_id);
+  const start = p.started_at_ms, end = p.completed_at_ms;
+  if (!turnId || !Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end < start) return null;
+  // Never retain message content. The outer JSONL timestamp alone cannot measure streaming time.
+  return { threadId: normalizeLocalId(p.thread_id), turnId, timestamp: end, start, final: p.item.phase === "final_answer" };
 }
 
 export function parseLocalTaskStartedEvent(line) {
@@ -522,6 +537,7 @@ export function parseLocalTokenUsageEvent(line, expectedDate = null) {
     inputTokens,
     cachedInputTokens,
     outputTokens: readTokenField(last, "outputTokens", "output_tokens"),
+    reasoningOutputTokens: readTokenField(last, "reasoningOutputTokens", "reasoning_output_tokens"),
     identity: createHash("sha256").update(text).digest("hex").slice(0, 32),
   };
 }
@@ -788,33 +804,42 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
   let handle = null;
   let appendedBytes = 0;
   try {
+    const { size, mtimeMs } = statSync(filePath);
+    // Rollouts are appended. Do not reopen idle files or reread the same
+    // unfinished line on every tick. A short read is retried on the next scan.
+    if (size === fileState.offset || (size === fileState.partialSize && mtimeMs === fileState.partialMtime)) return 0;
     handle = openSync(filePath, "r");
-    const size = fstatSync(handle).size;
     if (size < fileState.offset) fileState.offset = 0;
     let readPosition = fileState.offset;
     const initialPosition = readPosition;
-    let pending = Buffer.alloc(0);
+    const pending = [];
+    let pendingBytes = 0;
     while (readPosition < size) {
       const length = Math.min(LOCAL_TOKEN_READ_CHUNK_BYTES, size - readPosition);
       const chunk = Buffer.allocUnsafe(length);
       const bytesRead = readSync(handle, chunk, 0, length, readPosition);
       if (!bytesRead) break;
       readPosition += bytesRead;
-      const current = pending.length
-        ? Buffer.concat([pending, chunk.subarray(0, bytesRead)])
-        : chunk.subarray(0, bytesRead);
+      const current = chunk.subarray(0, bytesRead);
       let lineStart = 0;
       for (let index = current.indexOf(0x0A); index >= 0; index = current.indexOf(0x0A, lineStart)) {
         let line = current.subarray(lineStart, index);
+        if (pendingBytes) {
+          // Large tool outputs can span many chunks. Join once, at the newline.
+          pending.push(line);
+          line = Buffer.concat(pending, pendingBytes + line.length);
+          pending.length = 0;
+          pendingBytes = 0;
+        }
         if (line.at(-1) === 0x0D) line = line.subarray(0, -1);
-        if (line.indexOf(TOKEN_COUNT_MARKER) >= 0
+        if (line.indexOf(RESPONSE_ITEM_MARKER) >= 0
+          || line.indexOf(TOKEN_COUNT_MARKER) >= 0
           || line.indexOf(TURN_CONTEXT_MARKER) >= 0
           || line.indexOf(THREAD_SETTINGS_MARKER) >= 0
           || line.indexOf(SESSION_META_MARKER) >= 0
           || line.indexOf(CONTEXT_COMPACTED_MARKER) >= 0
           || line.indexOf(TASK_COMPLETE_MARKER) >= 0
           || line.indexOf(TASK_STARTED_MARKER) >= 0
-          || line.indexOf(RESPONSE_ITEM_MARKER) >= 0
           || line.indexOf(RESPONSE_USAGE_MARKER) >= 0
           || line.indexOf(ITEM_COMPLETE_MARKER) >= 0
           || line.indexOf(TURN_ABORTED_MARKER) >= 0) {
@@ -822,14 +847,58 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
         }
         lineStart = index + 1;
       }
-      pending = current.subarray(lineStart);
+      if (lineStart < bytesRead) {
+        pending.push(current.subarray(lineStart));
+        pendingBytes += bytesRead - lineStart;
+      }
     }
-    fileState.offset = readPosition - pending.length;
+    fileState.offset = readPosition - pendingBytes;
+    fileState.partialSize = pendingBytes && readPosition === size ? size : null;
+    fileState.partialMtime = mtimeMs;
     appendedBytes = Math.max(0, readPosition - initialPosition);
   } finally {
     if (handle !== null) closeSync(handle);
   }
   return appendedBytes;
+}
+
+function liveTurnSpeeds(active, sample, now) {
+  const durationMs = now - active.startAt;
+  const last = sample?.lastUsage;
+  const intervalMs = last ? last.timestamp - (sample.previousUsageAt ?? active.startAt) : 0;
+  const outputTokens = Number.isSafeInteger(sample?.output) && sample.output > 0 ? sample.output : null;
+  // Usage is emitted in batches, not per streamed token. A usage timestamp
+  // without a preceding assistant message only bounds the first-token time.
+  const messageAt = sample?.firstMessageAt;
+  const upperBound = sample?.firstUsageAt != null && (messageAt == null || sample.firstUsageAt < messageAt);
+  const firstAt = upperBound ? sample.firstUsageAt : messageAt;
+  const firstTokenLatencyMs = firstAt >= active.startAt && firstAt <= now ? firstAt - active.startAt : null;
+  return {
+    lastOutputSpeed: intervalMs >= MIN_ANSWER_SAMPLE_MS && last.timestamp <= now
+      && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens
+      ? (last.outputTokens - last.reasoningOutputTokens) * 1000 / intervalMs : null,
+    firstTokenLatencyMs,
+    turnOutputSpeed: outputTokens && durationMs > 0 ? outputTokens * 1000 / durationMs : null,
+    liveSpeed: { durationMs, outputTokens, upperBound, waiting: firstTokenLatencyMs === null },
+  };
+}
+
+function completedTurnSpeeds(completion, answer, turn) {
+  if (!completion || completion.failed) return {};
+  const { firstTokenMs, durationMs } = completion;
+  const sampleMs = answer ? answer.timestamp - answer.start : 0;
+  const last = turn.lastUsage;
+  // An earlier tool request is not a substitute if the final usage event is missing.
+  const missingFinalUsage = answer && (!last || last.timestamp < answer.timestamp);
+  const matched = sampleMs >= MIN_ANSWER_SAMPLE_MS && (durationMs === null || sampleMs <= durationMs)
+    && !missingFinalUsage && turn.previousUsageAt <= answer.start
+    && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens;
+  return {
+    lastOutputSpeed: matched ? (last.outputTokens - last.reasoningOutputTokens) * 1000 / sampleMs : null,
+    firstTokenLatencyMs: durationMs === null || firstTokenMs <= durationMs ? firstTokenMs : null,
+    turnOutputSpeed: !missingFinalUsage && durationMs > 0 && turn.output > 0 && Number.isSafeInteger(turn.output)
+      ? turn.output * 1000 / durationMs : null,
+  };
 }
 
 export class LocalCodexTokenTracker {
@@ -904,6 +973,10 @@ export class LocalCodexTokenTracker {
       executionTimeUpdatedAt: null,
       cacheHitRate: null,
       lastTurnCacheHitRate: null,
+      lastOutputSpeed: null,
+      firstTokenLatencyMs: null,
+      turnOutputSpeed: null,
+      liveSpeed: null,
       contextCompactions: null,
       quotaExceeded: null,
       autoResumeTasks: {},
@@ -914,6 +987,7 @@ export class LocalCodexTokenTracker {
 
   resetDate(now) {
     this.dailyDate = localDateKey(now);
+    this.unclassified = this.classificationReady ? null : [];
     const saved = loadLocalTokenCounter(this.counterPath, this.dailyDate);
     this.tokenAccountKey = saved.tokenAccountKey ?? null;
     this.todayTokens = saved.todayTokens;
@@ -980,12 +1054,18 @@ export class LocalCodexTokenTracker {
 
   emit(view) {
     view = { ...view, tokenAccountKey: this.tokenAccountKey ?? null };
+    const sampledAt = view.fetchedAt ?? this.now();
+    let active = view.executionTimeRunning;
     const visibleThreadSignature = JSON.stringify([...this.visibleThreadIds].map((threadId) => {
-      const task = this.getThreadView(threadId, view.fetchedAt ?? this.now());
+      const task = this.getThreadView(threadId, sampledAt);
+      active ||= task.executionTimeRunning;
       // Completed tasks need no update merely because another scan took place.
       if (!task.executionTimeRunning) delete task.executionTimeUpdatedAt;
       return task;
     }));
+    // A model or tool can run for longer than the idle scan threshold without
+    // writing a batch. Keep the active cadence until completion or inactivity.
+    if (active) this.lastActivityAt = sampledAt;
     const unchanged = this.view.status === view.status
       && this.view.tokenAccountKey === view.tokenAccountKey
       && this.view.dailyDate === view.dailyDate
@@ -1009,6 +1089,9 @@ export class LocalCodexTokenTracker {
       && (!view.executionTimeRunning || this.view.executionTimeUpdatedAt === view.executionTimeUpdatedAt)
       && this.view.cacheHitRate === view.cacheHitRate
       && this.view.lastTurnCacheHitRate === view.lastTurnCacheHitRate
+      && this.view.lastOutputSpeed === view.lastOutputSpeed
+      && this.view.firstTokenLatencyMs === view.firstTokenLatencyMs
+      && this.view.turnOutputSpeed === view.turnOutputSpeed
       && this.view.contextCompactions === view.contextCompactions
       && this.view.quotaExceeded?.eventId === view.quotaExceeded?.eventId
       && JSON.stringify(this.view.autoResumeTasks) === JSON.stringify(view.autoResumeTasks)
@@ -1114,7 +1197,9 @@ export class LocalCodexTokenTracker {
       ? value.trim().toLowerCase().match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)?.[0] || null
       : null;
     const task = threadId ? this.threadLatest.get(threadId) : null;
-    const tokens = this.taskTokenView(threadId);
+    const { active, ...execution } = this.executionView(threadId, now);
+    const tokens = this.taskTokenView(threadId, active);
+    const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     return {
       currentThreadId: threadId,
       currentTaskTokens: tokens.tokens,
@@ -1122,8 +1207,12 @@ export class LocalCodexTokenTracker {
       lastTurnTokens: tokens.lastTokens,
       lastTurnSpeed: tokens.lastTurnSpeed ?? null,
       lastTurnCacheHitRate: tokens.lastCacheRate,
+      lastOutputSpeed: speeds.lastOutputSpeed ?? null,
+      firstTokenLatencyMs: speeds.firstTokenLatencyMs ?? null,
+      turnOutputSpeed: speeds.turnOutputSpeed ?? null,
+      liveSpeed: speeds.liveSpeed ?? null,
       currentStatus: SESSION_STATUS_VALUES.has(task?.currentStatus) ? task.currentStatus : null,
-      ...this.executionView(threadId, now),
+      ...execution,
       cacheHitRate: tokens.cacheRate,
       contextCompactions: task?.contextCompactions ?? (threadId ? 0 : null),
       quotaExceeded: task?.quotaExceeded ?? null,
@@ -1150,6 +1239,41 @@ export class LocalCodexTokenTracker {
     return tasks;
   }
 
+  recordProviderUsage(event, identity, modelProvider, delta, previousCostEvent) {
+    const officialUsage = delta > 0 && this.officialModelProviders.has(modelProvider);
+    if (officialUsage) this.history?.recordToken(event, identity, estimateRequestCost(event, previousCostEvent, this.modelRates));
+    if (officialUsage
+      && Number.isSafeInteger(this.officialLifetimeTokens)
+      && Number.isFinite(this.officialLifetimeCheckpointAt)
+      && event.timestamp > this.officialLifetimeCheckpointAt
+      && !this.officialLifetimeSeenEvents.has(identity)) {
+      const nextPendingTokens = this.officialLifetimePendingTokens + delta;
+      if (Number.isSafeInteger(nextPendingTokens)) {
+        this.officialLifetimePendingTokens = nextPendingTokens;
+        this.officialLifetimeSeenEvents.add(identity);
+        this.counterDirty = true;
+      }
+    }
+    if (officialUsage
+      && Number.isSafeInteger(this.officialLast7DaysTokens)
+      && Number.isFinite(this.officialLast7DaysCheckpointAt)
+      && event.timestamp > this.officialLast7DaysCheckpointAt
+      && !this.officialLast7DaysSeenEvents.has(identity)) {
+      const nextPendingTokens = this.officialLast7DaysPendingTokens + delta;
+      if (Number.isSafeInteger(nextPendingTokens)) {
+        this.officialLast7DaysPendingTokens = nextPendingTokens;
+        this.officialLast7DaysSeenEvents.add(identity);
+        this.counterDirty = true;
+      }
+    }
+    if (event.date !== this.dailyDate || this.seenEvents.has(identity)) return;
+    this.seenEvents.add(identity);
+    this.counterDirty = true;
+    if (!officialUsage) return;
+    const nextTodayTokens = this.todayTokens + delta;
+    if (Number.isSafeInteger(nextTodayTokens)) this.todayTokens = nextTodayTokens;
+  }
+
   setOfficialModelProviders(values) {
     const normalized = new Set(
       Array.isArray(values)
@@ -1163,7 +1287,7 @@ export class LocalCodexTokenTracker {
     if (wasReady && nextKey === previousKey) return false;
     this.officialModelProviders = normalized;
     if (this.dailyDate === null) this.resetDate(this.now());
-    else {
+    else if (wasReady || !this.unclassified) {
       this.fileStates.clear();
       this.threadLatest.clear();
       this.threadExecutions.clear();
@@ -1176,7 +1300,7 @@ export class LocalCodexTokenTracker {
   observeExecution(state, event, kind) {
     const executionThreadId = state.executionThreadId || state.threadId;
     if (!executionThreadId || !Number.isFinite(event.timestamp)) return;
-    const turnId = event.turnId || state.executionTurnId || state.currentTurnId;
+    const turnId = event.turnId || state.currentTurnId;
     if (!turnId) return;
     // A fork can have sparse logs containing only its own completion record.
     // Use the turn identity, not a replayed outer timestamp, to exclude ancestry.
@@ -1209,7 +1333,7 @@ export class LocalCodexTokenTracker {
     }
     if (kind !== "activity") {
       const stats = this.turnCacheStats.get(executionThreadId);
-      if (stats?.completions.has(turnId)) stats.dirty = true;
+      if (stats?.lastCompletion?.turnId === turnId) stats.dirty = true;
     }
     if (kind === "complete" || kind === "abort") {
       turn.ended = true;
@@ -1227,8 +1351,8 @@ export class LocalCodexTokenTracker {
     let known = false;
     let estimated = false;
     let incomplete = !turns?.size;
-    let running = false;
-    for (const turn of turns?.values() || []) {
+    let active = null;
+    for (const [id, turn] of turns || []) {
       if (turn.durationMs !== null) {
         total += turn.durationMs;
         known = true;
@@ -1242,7 +1366,7 @@ export class LocalCodexTokenTracker {
         total += duration;
         known = true;
         estimated = true;
-        running ||= live;
+        if (live && (!active || active.startAt < turn.startAt)) active = { id, startAt: turn.startAt };
       } else incomplete = true;
       incomplete ||= turn.incomplete || (!turn.ended && !live) || (turn.ended && duration === 0);
     }
@@ -1250,7 +1374,8 @@ export class LocalCodexTokenTracker {
       executionTimeMs: known && Number.isSafeInteger(total) ? total : null,
       executionTimeEstimated: estimated,
       executionTimeIncomplete: incomplete,
-      executionTimeRunning: running,
+      active,
+      executionTimeRunning: Boolean(active),
       executionTimeUpdatedAt: new Date(now).toISOString(),
     };
   }
@@ -1258,7 +1383,7 @@ export class LocalCodexTokenTracker {
   turnStats(threadId) {
     let stats = this.turnCacheStats.get(threadId);
     if (!stats) {
-      stats = { events: new Map(), completions: new Map(), speedSamples: new Map(), dirty: true };
+      stats = { events: new Map(), messages: new Map(), speedSamples: new Map(), lastCompletion: null, dirty: true };
       this.turnCacheStats.set(threadId, stats);
     }
     return stats;
@@ -1266,7 +1391,7 @@ export class LocalCodexTokenTracker {
 
   observeTurnSpeedSample(state, sample) {
     const threadId = state.executionThreadId || state.threadId;
-    const turnId = sample.turnId || state.executionTurnId || state.currentTurnId;
+    const turnId = sample.turnId || state.currentTurnId;
     if (!threadId || !turnId || (sample.threadId && sample.threadId !== threadId)) return;
     if (state.executionForked && (sample.at < state.executionSessionTimestamp
       || (uuidV7Timestamp(turnId) ?? 0) < state.executionSessionTimestamp)) return;
@@ -1274,33 +1399,44 @@ export class LocalCodexTokenTracker {
     let samples = stats.speedSamples.get(turnId);
     if (!samples) stats.speedSamples.set(turnId, samples = new TurnSpeedSamples());
     samples.add(sample);
-    if (stats.completions.has(turnId)) stats.dirty = true;
+    if (stats.lastCompletion?.turnId === turnId) stats.dirty = true;
   }
 
-  observeTurnCache(state, event, completed = false) {
+  observeTurnStats(state, event, kind) {
     const threadId = state.executionThreadId || state.threadId;
-    const activeTurnId = state.executionTurnId || state.currentTurnId;
-    if (completed && event.turnId && activeTurnId && event.turnId !== activeTurnId) return;
-    const turnId = event.turnId || activeTurnId;
-    if (!threadId || (state.executionForked && event.timestamp < state.executionSessionTimestamp)) return;
+    const activeTurn = state.currentTurnId;
+    const turnId = event.turnId || activeTurn;
+    if (!threadId || (event.threadId && event.threadId !== threadId)) return;
+    if (state.executionForked && (uuidV7Timestamp(turnId) ?? event.timestamp) < state.executionSessionTimestamp) return;
     const stats = this.turnStats(threadId);
-    if (completed && turnId) stats.completions.set(turnId, Math.max(stats.completions.get(turnId) || 0, event.timestamp));
-    else if (!completed) {
+    if (kind === "complete") {
+      if (!turnId || (activeTurn && activeTurn !== turnId) || event.timestamp < stats.lastCompletion?.timestamp) return;
+      const { timestamp, durationMs, firstTokenMs, failed } = event;
+      stats.lastCompletion = { turnId, timestamp, durationMs, firstTokenMs, failed };
+    } else if (kind === "message") {
+      const messages = stats.messages.get(turnId) || { firstAt: event.start };
+      messages.firstAt = Math.min(messages.firstAt, event.start);
+      if (event.final && (!messages.answer || event.timestamp >= messages.answer.timestamp)) messages.answer = event;
+      stats.messages.set(turnId, messages);
+    } else {
       const prior = stats.events.get(event.identity);
-      const model = event.model ?? state.currentModel ?? state.settingsModel ?? prior?.model ?? null;
-      stats.events.set(event.identity, { ...event, turnId: turnId ?? prior?.turnId, model });
+      const model = event.model ?? prior?.model ?? null;
+      const serviceTier = event.serviceTier ?? (model === prior?.model ? prior.serviceTier : null);
+      stats.events.set(event.identity, { ...event, turnId: turnId ?? prior?.turnId, model, serviceTier });
     }
     stats.dirty = true;
   }
 
-  taskTokenView(threadId) {
+  taskTokenView(threadId, active) {
     const stats = this.turnCacheStats.get(threadId);
     if (!stats) return { tokens: null, cacheRate: null, lastTokens: null, lastCacheRate: null };
-    if (!stats.dirty) return stats.view;
+    if (!stats.dirty && stats.activeId === active?.id) return stats.view;
     let previousTotal = null, tokens = 0, input = 0, cached = 0;
     let previousEvent = null, costMicroUsd = 0, pricedEvents = 0;
     let usedDefault = false, partial = false;
-    const turns = new Map();
+    const last = stats.lastCompletion;
+    const live = active ? { output: 0, firstMessageAt: stats.messages.get(active.id)?.firstAt } : null;
+    const turn = { tokens: 0, input: 0, cached: 0, valid: true, output: 0, estimatedOutput: 0, lastUsage: null, previousUsageAt: 0 };
     for (const event of [...stats.events.values()].sort((a, b) => a.timestamp - b.timestamp)) {
       if (event.totalTokens !== null && event.totalTokens === previousTotal) continue;
       if (event.totalTokens !== null) previousTotal = event.totalTokens;
@@ -1317,25 +1453,34 @@ export class LocalCodexTokenTracker {
       tokens += event.tokens;
       if (Number.isSafeInteger(event.inputTokens)) input += event.inputTokens;
       if (Number.isSafeInteger(event.cachedInputTokens)) cached += event.cachedInputTokens;
-      if (!event.turnId || event.timestamp > (stats.completions.get(event.turnId) ?? Infinity)) continue;
-      const turn = turns.get(event.turnId) || { tokens: 0, input: 0, cached: 0, valid: true, output: 0, validOutput: true };
+      if (active && event.turnId === active.id && event.timestamp >= active.startAt) {
+        if (event.outputTokens === null) live.output = null;
+        else if (event.outputTokens > 0) {
+          live.firstUsageAt ??= event.timestamp;
+          live.previousUsageAt = live.lastUsage?.timestamp;
+          live.lastUsage = event;
+          if (live.output !== null) live.output += event.outputTokens;
+        }
+      }
+      if (!last || event.turnId !== last.turnId || event.timestamp > last.timestamp) continue;
       turn.tokens += event.tokens;
-      if (Number.isSafeInteger(output) && output >= 0) turn.output += output;
-      else turn.validOutput = false;
+      turn.previousUsageAt = turn.lastUsage?.timestamp ?? 0;
+      turn.lastUsage = event;
+      turn.output = turn.output !== null && event.outputTokens !== null ? turn.output + event.outputTokens : null;
+      turn.estimatedOutput = turn.estimatedOutput !== null && output !== null ? turn.estimatedOutput + output : null;
       if (Number.isSafeInteger(event.inputTokens) && Number.isSafeInteger(event.cachedInputTokens)) {
         turn.input += event.inputTokens; turn.cached += event.cachedInputTokens;
       } else turn.valid = false;
-      turns.set(event.turnId, turn);
     }
-    const last = [...stats.completions.entries()].sort((a, b) => b[1] - a[1])[0];
-    const turn = last ? turns.get(last[0]) : null;
     stats.view = { tokens: stats.events.size && Number.isSafeInteger(tokens) ? tokens : null,
       sessionCost: pricedEvents && Number.isFinite(costMicroUsd) ? { usd: costMicroUsd / 1_000_000, usedDefault, partial } : null,
       cacheRate: input > 0 ? Math.min(100, 100 * cached / input) : null,
-      lastTokens: last ? (turn?.tokens ?? 0) : null,
-      lastTurnSpeed: last ? completedTurnSpeed(this.threadExecutions.get(threadId)?.get(last[0]), last[1],
-        turn?.validOutput ? turn.output : null, stats.speedSamples.get(last[0])) : null,
-      lastCacheRate: turn?.valid && turn.input > 0 ? Math.min(100, 100 * turn.cached / turn.input) : null };
+      lastTokens: last ? turn.tokens : null,
+      lastTurnSpeed: last ? completedTurnSpeed(this.threadExecutions.get(threadId)?.get(last.turnId), last.timestamp,
+        turn.estimatedOutput, stats.speedSamples.get(last.turnId)) : null,
+      lastCacheRate: turn.valid && turn.input > 0 ? Math.min(100, 100 * turn.cached / turn.input) : null,
+      live, ...completedTurnSpeeds(last, stats.messages.get(last?.turnId)?.answer, turn) };
+    stats.activeId = active?.id;
     stats.dirty = false;
     return stats.view;
   }
@@ -1346,6 +1491,14 @@ export class LocalCodexTokenTracker {
       const now = this.now();
       const date = localDateKey(now);
       if (date !== this.dailyDate) this.resetDate(now);
+      // The first CLI response often arrives after the initial log scan.
+      // Classify that scan against the resolved providers without reading it again.
+      if (this.classificationReady && this.unclassified) {
+        for (const { event, identity, modelProvider, delta, previousCostEvent } of this.unclassified) {
+          this.recordProviderUsage(event, identity, modelProvider, delta, previousCostEvent);
+        }
+        this.unclassified = null;
+      }
       const dayStart = localStartOfDay(now);
       const checkpoints = [this.officialLifetimeCheckpointAt, this.officialLast7DaysCheckpointAt]
         .filter((value) => Number.isFinite(value));
@@ -1366,7 +1519,6 @@ export class LocalCodexTokenTracker {
           offset: 0,
           threadId: sessionThreadIdFromPath(filePath),
           executionThreadId: null,
-          executionTurnId: null,
           executionForked: false,
           executionSessionTimestamp: null,
           logicalSessionId: null,
@@ -1377,16 +1529,9 @@ export class LocalCodexTokenTracker {
           settingsTier: null,
           turnTier: null,
           currentTurnId: null,
-          currentTurnTokens: 0,
-          lastCompletedTurnTokens: null,
           currentStatus: null,
-          sessionTokens: null,
-          sessionInputTokens: null,
-          sessionCachedInputTokens: null,
           contextCompactions: 0,
           lastTotalTokens: null,
-          lastTotalInputTokens: null,
-          lastTotalCachedInputTokens: null,
           totalEpoch: 0,
           fileMetaSeen: false,
           forked: false,
@@ -1432,56 +1577,34 @@ export class LocalCodexTokenTracker {
               } else if (context.kind === "model") {
                 state.currentModel = context.model;
                 state.turnTier = context.serviceTier ?? null;
-              } else if (context.kind === "turn") {
-                if (context.serviceTier || context.turnId !== state.currentTurnId) state.turnTier = context.serviceTier ?? null;
-                if (context.model || context.turnId !== state.currentTurnId) state.currentModel = context.model ?? state.settingsModel;
-                state.executionTurnId = context.turnId;
-                if (state.quotaExceeded && Number(context.timestamp) > Number(state.quotaExceeded.timestamp)) {
-                  state.quotaExceeded = null;
-                  state.quotaProvider = null;
-                }
-                if (context.turnId !== state.currentTurnId) {
-                  state.currentTurnId = context.turnId;
-                  state.currentTurnTokens = 0;
-                }
-                state.currentStatus = "running";
-                if (state.forked && !state.forkReady) {
-                  const turnTimestamp = uuidV7Timestamp(context.turnId) ?? context.timestamp;
-                  if (Number.isFinite(turnTimestamp)
-                    && Number.isFinite(state.forkSessionTimestamp)
-                    && turnTimestamp >= state.forkSessionTimestamp) {
-                    state.forkReady = true;
-                  }
-                }
-                this.observeExecution(state, context, "context");
-                if (state.threadId) {
-                  const previous = this.threadLatest.get(state.threadId) || {};
-                  if (!Number.isFinite(Number(previous.timestamp)) || Number(context.timestamp) >= Number(previous.timestamp)) {
-                    this.threadLatest.set(state.threadId, {
-                      ...previous,
-                      timestamp: Number(context.timestamp),
-                      turnId: context.turnId,
-                      currentStatus: state.currentStatus,
-                      quotaExceeded: state.quotaExceeded,
-                      quotaProvider: state.quotaProvider,
-                    });
-                  }
-                }
               }
-              return;
+              if (context.kind !== "turn") return;
             }
-            const taskStarted = parseLocalTaskStartedEvent(line);
-            if (taskStarted) {
-              if (taskStarted.turnId && taskStarted.turnId !== state.executionTurnId) {
-                state.currentModel = state.settingsModel;
-                state.turnTier = null;
-              }
-              state.executionTurnId = taskStarted.turnId;
+            // A manual turn can start well before turn_context is written.
+            // Retire the previous quota wait and attribute early usage to this turn.
+            const start = context || parseLocalTaskStartedEvent(line);
+            if (start) {
+              if (start.serviceTier || start.turnId !== state.currentTurnId) state.turnTier = start.serviceTier ?? null;
+              if (start.model || start.turnId !== state.currentTurnId) state.currentModel = start.model ?? state.settingsModel;
+              state.currentTurnId = start.turnId;
+              state.currentStatus = "running";
+              state.quotaExceeded = null;
+              state.quotaProvider = null;
               if (state.forked && !state.forkReady) {
-                const turnTimestamp = uuidV7Timestamp(taskStarted.turnId) ?? taskStarted.timestamp;
-                if (Number.isFinite(state.forkSessionTimestamp) && turnTimestamp >= state.forkSessionTimestamp) state.forkReady = true;
+                const turnTimestamp = uuidV7Timestamp(start.turnId) ?? start.timestamp;
+                if (Number.isFinite(turnTimestamp) && Number.isFinite(state.forkSessionTimestamp)
+                  && turnTimestamp >= state.forkSessionTimestamp) state.forkReady = true;
               }
-              this.observeExecution(state, taskStarted, "start");
+              this.observeExecution(state, start, context ? "context" : "start");
+              if (state.threadId) {
+                const previous = this.threadLatest.get(state.threadId) || {};
+                if (!Number.isFinite(previous.timestamp) || Number(start.timestamp) >= previous.timestamp) {
+                  this.threadLatest.set(state.threadId, {
+                    ...previous, timestamp: Number(start.timestamp), turnId: start.turnId,
+                    currentStatus: "running", quotaExceeded: null, quotaProvider: null,
+                  });
+                }
+              }
               return;
             }
             const turnAborted = parseLocalTurnAbortedEvent(line);
@@ -1507,9 +1630,9 @@ export class LocalCodexTokenTracker {
             }
             const taskComplete = parseLocalTaskCompleteEvent(line);
             if (taskComplete) {
-              this.observeTurnCache(state, taskComplete, true);
+              this.observeTurnStats(state, taskComplete, "complete");
               this.observeExecution(state, taskComplete, "complete");
-              const quotaExceeded = parseLocalQuotaExceededEvent(line);
+              const quotaExceeded = quotaExceededFromCompletion(taskComplete);
               state.quotaExceeded = quotaExceeded
                 ? {
                     ...quotaExceeded,
@@ -1519,16 +1642,12 @@ export class LocalCodexTokenTracker {
               state.quotaProvider = quotaExceeded && state.forkReady
                 ? state.currentProvider || state.fallbackProvider : null;
               state.currentStatus = quotaExceeded ? "quota-paused" : "completed";
-              if (!taskComplete.turnId || taskComplete.turnId === state.currentTurnId) {
-                state.lastCompletedTurnTokens = state.currentTurnTokens;
-              }
               if (state.threadId) {
                 const previous = this.threadLatest.get(state.threadId) || {};
                 if (!Number.isFinite(Number(previous.timestamp)) || taskComplete.timestamp >= Number(previous.timestamp)) {
                   this.threadLatest.set(state.threadId, {
                     ...previous,
                     timestamp: taskComplete.timestamp,
-                    tokens: state.lastCompletedTurnTokens,
                     turnId: taskComplete.turnId || state.currentTurnId,
                     currentStatus: state.currentStatus,
                     quotaExceeded: state.quotaExceeded,
@@ -1558,6 +1677,10 @@ export class LocalCodexTokenTracker {
               if (line.includes('"response_item"') || line.includes('"token_usage_record"') || line.includes('"item_completed"')) {
                 try {
                   const item = JSON.parse(line);
+                  // A completed assistant message contributes both visible-answer timing
+                  // and the generation span used to exclude tool waits from the custom TPS.
+                  const message = parseAgentMessageTiming(item);
+                  if (message) this.observeTurnStats(state, message, "message");
                   const speedSample = turnSpeedSample(item);
                   if (speedSample) this.observeTurnSpeedSample(state, speedSample);
                   const payload = item?.payload;
@@ -1565,7 +1688,7 @@ export class LocalCodexTokenTracker {
                     : ["reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
                       "local_shell_call", "web_search_call", "image_generation_call", "computer_call", "computer_call_output"].includes(payload?.type);
                   if (item?.type === "response_item" && executionActivity) this.observeExecution(state, {
-                    timestamp: Date.parse(String(item.timestamp ?? "")), turnId: state.executionTurnId || state.currentTurnId,
+                    timestamp: Date.parse(String(item.timestamp ?? "")), turnId: state.currentTurnId,
                   }, "activity");
                 } catch {}
               }
@@ -1573,11 +1696,11 @@ export class LocalCodexTokenTracker {
             }
             // Keep the logged tier with each request for both session and quota pricing.
             // A settings record from a different model is not evidence of Fast mode.
-            const requestModel = event.model ?? state.currentModel ?? state.settingsModel;
-            if (!event.serviceTier && requestModel === (state.currentModel ?? state.settingsModel)) {
-              event.serviceTier = state.turnTier ?? (requestModel === state.settingsModel ? state.settingsTier : null);
+            event.model ??= state.currentModel ?? state.settingsModel;
+            if (!event.serviceTier && event.model === (state.currentModel ?? state.settingsModel)) {
+              event.serviceTier = state.turnTier ?? (event.model === state.settingsModel ? state.settingsTier : null);
             }
-            this.observeExecution(state, { timestamp: event.timestamp, turnId: state.executionTurnId || state.currentTurnId }, "activity");
+            this.observeExecution(state, { timestamp: event.timestamp, turnId: state.currentTurnId }, "activity");
             const previousTotalTokens = state.lastTotalTokens;
             const totalChanged = event.totalTokens === null || event.totalTokens !== previousTotalTokens;
             if (event.totalTokens !== null
@@ -1588,33 +1711,13 @@ export class LocalCodexTokenTracker {
             if (event.totalTokens !== null) state.lastTotalTokens = event.totalTokens;
             const delta = totalChanged ? event.tokens : 0;
             const previousCostEvent = state.lastCostEvent;
-            if (totalChanged) state.lastCostEvent = event;
-            if (totalChanged) this.observeTurnCache(state, event);
             if (totalChanged) {
-              const nextSessionTokens = (state.sessionTokens ?? 0) + event.tokens;
-              if (Number.isSafeInteger(nextSessionTokens)) state.sessionTokens = nextSessionTokens;
-            }
-            if (event.totalInputTokens !== null) state.lastTotalInputTokens = event.totalInputTokens;
-            if (event.totalCachedInputTokens !== null) state.lastTotalCachedInputTokens = event.totalCachedInputTokens;
-            if (totalChanged && Number.isSafeInteger(event.inputTokens)) {
-              const nextSessionInputTokens = (state.sessionInputTokens ?? 0) + event.inputTokens;
-              if (Number.isSafeInteger(nextSessionInputTokens)) state.sessionInputTokens = nextSessionInputTokens;
-            }
-            if (totalChanged && Number.isSafeInteger(event.cachedInputTokens)) {
-              const nextSessionCachedInputTokens = (state.sessionCachedInputTokens ?? 0) + event.cachedInputTokens;
-              if (Number.isSafeInteger(nextSessionCachedInputTokens)) state.sessionCachedInputTokens = nextSessionCachedInputTokens;
-            }
-            if (state.currentTurnId && totalChanged && event.tokens > 0) {
-              const nextCurrentTurnTokens = state.currentTurnTokens + event.tokens;
-              if (Number.isSafeInteger(nextCurrentTurnTokens)) state.currentTurnTokens = nextCurrentTurnTokens;
+              state.lastCostEvent = event;
+              this.observeTurnStats(state, event, "usage");
             }
             if (state.threadId && (!this.threadLatest.has(state.threadId) || event.timestamp >= this.threadLatest.get(state.threadId).timestamp)) {
               this.threadLatest.set(state.threadId, {
-                ...event,
-                sessionTokens: state.sessionTokens,
-                sessionInputTokens: state.sessionInputTokens,
-                sessionCachedInputTokens: state.sessionCachedInputTokens,
-                tokens: state.lastCompletedTurnTokens,
+                timestamp: event.timestamp,
                 turnId: state.currentTurnId,
                 currentStatus: state.currentStatus,
                 contextCompactions: state.contextCompactions,
@@ -1622,46 +1725,20 @@ export class LocalCodexTokenTracker {
                 quotaProvider: state.quotaProvider,
               });
             }
-            if (!this.classificationReady) return;
             if (state.forked && !state.forkReady) return;
             const identityScope = state.currentTurnId || state.logicalSessionId || state.threadId || "unknown";
             const identity = event.totalTokens === null
               ? `${identityScope}:last:${event.tokens}:${event.identity}`
               : `${identityScope}:epoch:${state.totalEpoch}:total:${event.totalTokens}`;
             const modelProvider = state.currentProvider || state.fallbackProvider;
-            const officialUsage = delta !== null && delta > 0 && this.officialModelProviders.has(modelProvider);
-            if (officialUsage) this.history?.recordToken(event, identity, estimateRequestCost(
-              { ...event, model: event.model ?? state.currentModel ?? state.settingsModel }, previousCostEvent, this.modelRates));
-            if (officialUsage
-              && Number.isSafeInteger(this.officialLifetimeTokens)
-              && Number.isFinite(this.officialLifetimeCheckpointAt)
-              && event.timestamp > this.officialLifetimeCheckpointAt
-              && !this.officialLifetimeSeenEvents.has(identity)) {
-              const nextPendingTokens = this.officialLifetimePendingTokens + delta;
-              if (Number.isSafeInteger(nextPendingTokens)) {
-                this.officialLifetimePendingTokens = nextPendingTokens;
-                this.officialLifetimeSeenEvents.add(identity);
-                this.counterDirty = true;
-              }
+            if (this.classificationReady) {
+              this.recordProviderUsage(event, identity, modelProvider, delta, previousCostEvent);
+            } else if (this.unclassified) {
+              // Retain token metadata only, never log text or tool results.
+              if (this.unclassified.length < MAX_UNCLASSIFIED_EVENTS) {
+                this.unclassified.push({ event, identity, modelProvider, delta, previousCostEvent });
+              } else this.unclassified = null;
             }
-            if (officialUsage
-              && Number.isSafeInteger(this.officialLast7DaysTokens)
-              && Number.isFinite(this.officialLast7DaysCheckpointAt)
-              && event.timestamp > this.officialLast7DaysCheckpointAt
-              && !this.officialLast7DaysSeenEvents.has(identity)) {
-              const nextPendingTokens = this.officialLast7DaysPendingTokens + delta;
-              if (Number.isSafeInteger(nextPendingTokens)) {
-                this.officialLast7DaysPendingTokens = nextPendingTokens;
-                this.officialLast7DaysSeenEvents.add(identity);
-                this.counterDirty = true;
-              }
-            }
-            if (event.date !== this.dailyDate || this.seenEvents.has(identity)) return;
-            this.seenEvents.add(identity);
-            this.counterDirty = true;
-            if (!officialUsage) return;
-            const nextTodayTokens = this.todayTokens + delta;
-            if (Number.isSafeInteger(nextTodayTokens)) this.todayTokens = nextTodayTokens;
           });
           state.initialized = true;
           if (appendedBytes > 0) activityDetected = true;
@@ -1751,7 +1828,7 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
   const buckets = Array.isArray(tokenUsageResponse?.dailyUsageBuckets) ? tokenUsageResponse.dailyUsageBuckets : null;
   const todayKey = localDateKey(now);
   const todayBucket = buckets?.find((item) => item?.startDate === todayKey);
-  const todayTokens = todayBucket ? Math.max(0, Number(todayBucket.tokens) || 0) : null;
+  const todayTokens = readTokenField(todayBucket, "tokens");
   const bucketByDate = new Map((buckets || [])
     .filter((item) => typeof item?.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(item.startDate))
     .map((item) => [item.startDate, item]));
@@ -1759,8 +1836,9 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
     const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
     return bucketByDate.get(localDateKey(date)) || null;
   }).filter(Boolean);
-  const last7DaysTokens = last7DaysBuckets.length
-    ? last7DaysBuckets.reduce((total, item) => total + Math.max(0, Number(item.tokens) || 0), 0)
+  const weekCounts = last7DaysBuckets.map(item => readTokenField(item, "tokens"));
+  const last7DaysTokens = weekCounts.length && weekCounts.every(Number.isSafeInteger)
+    ? weekCounts.reduce((total, count) => total + count, 0)
     : null;
   const latestUsageDate = buckets
     ?.map((item) => typeof item?.startDate === "string" ? item.startDate : null)
@@ -1771,9 +1849,7 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
   const tokenUsageNotice = tokenUsageAvailable && !todayBucket
     ? `官方接口暂无 ${todayKey} 的 Token 数据${latestUsageDate ? `，最新数据截至 ${latestUsageDate}` : ""}`
     : null;
-  const lifetimeTokens = Number.isFinite(Number(tokenUsageResponse?.summary?.lifetimeTokens))
-    ? Math.max(0, Number(tokenUsageResponse.summary.lifetimeTokens))
-    : null;
+  const lifetimeTokens = readTokenField(tokenUsageResponse?.summary, "lifetimeTokens", "lifetime_tokens");
   return {
     status: windows.length || todayTokens !== null ? "ready" : "unavailable",
     planType,
@@ -1824,6 +1900,11 @@ export function mergeOfficialLocalUsage(officialView, localView, now = new Date(
     lastTurnSpeed: localView?.lastTurnSpeed ?? null,
     lastTurnCacheHitRate: Number.isFinite(localView?.lastTurnCacheHitRate)
       ? Math.max(0, Math.min(100, localView.lastTurnCacheHitRate)) : null,
+    lastOutputSpeed: Number.isFinite(localView?.lastOutputSpeed) && localView.lastOutputSpeed > 0 ? localView.lastOutputSpeed : null,
+    firstTokenLatencyMs: Number.isSafeInteger(localView?.firstTokenLatencyMs) && localView.firstTokenLatencyMs >= 0
+      ? localView.firstTokenLatencyMs : null,
+    turnOutputSpeed: Number.isFinite(localView?.turnOutputSpeed) && localView.turnOutputSpeed > 0 ? localView.turnOutputSpeed : null,
+    liveSpeed: localView?.executionTimeRunning === true ? localView.liveSpeed ?? null : null,
     currentStatus: SESSION_STATUS_VALUES.has(localView?.currentStatus) ? localView.currentStatus : null,
     executionTimeMs: Number.isSafeInteger(localView?.executionTimeMs) && localView.executionTimeMs >= 0 ? localView.executionTimeMs : null,
     executionTimeEstimated: localView?.executionTimeEstimated === true,
@@ -1936,10 +2017,8 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
       defaultVisible,
     });
   }
-  const resetWindow = officialWindows.find(({ item }) => item)?.item || null;
-  const resetValue = resetWindow && Number.isFinite(Number(resetWindow.resetsAt)) && Number(resetWindow.resetsAt) > 0
-    ? formatMetricReset(resetWindow.resetsAt)
-    : "--";
+  const resetAt = metrics.find(metric => metric.resetsAt > 0)?.resetsAt;
+  const resetValue = resetAt ? formatMetricReset(resetAt) : "--";
   metrics.push({
     id: "primaryReset",
     label: "重置时间",
@@ -2012,6 +2091,18 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
     ? "--"
     : String(Math.max(0, Math.round(Number(view.contextCompactions))));
   const ready = typeof view?.currentThreadId === "string" && view.currentThreadId.length > 0;
+  const live = ready && view.executionTimeRunning ? view.liveSpeed : null;
+  const timing = live ? {
+    running: true, durationMs: live.durationMs, sampledAt: view.executionTimeUpdatedAt || new Date(now).toISOString(),
+  } : {};
+  const outputSpeed = ready && Number.isFinite(view.lastOutputSpeed) && view.lastOutputSpeed > 0
+    ? `≈${view.lastOutputSpeed.toFixed(1)} tok/s` : "--";
+  const latency = live?.waiting ? `…${(live.durationMs / 1000).toFixed(1)}s`
+    : live?.upperBound ? `≤${(Math.ceil(view.firstTokenLatencyMs / 100) / 10).toFixed(1)}s`
+    : ready && Number.isSafeInteger(view.firstTokenLatencyMs) && view.firstTokenLatencyMs >= 0
+      ? `${live ? "≈" : ""}${(view.firstTokenLatencyMs / 1000).toFixed(1)}s` : "--";
+  const turnSpeed = ready && Number.isFinite(view.turnOutputSpeed) && view.turnOutputSpeed > 0
+    ? `${live ? "≈" : ""}${view.turnOutputSpeed.toFixed(1)} tok/s` : "--";
   return {
     id: "session",
     label: "本会话",
@@ -2053,6 +2144,32 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         value: Number.isFinite(view?.lastTurnCacheHitRate) ? `${Number(view.lastTurnCacheHitRate.toFixed(1))}%` : "--",
         display: `上次缓存 ${Number.isFinite(view?.lastTurnCacheHitRate) ? `${Number(view.lastTurnCacheHitRate.toFixed(1))}%` : "--"}`,
         detail: "最近一次已完成回答的缓存输入 Token / 输入 Token；生成中保留上次完成值。",
+        defaultVisible: false,
+      },
+      {
+        id: "lastOutputSpeed",
+        ...timing,
+        label: "输出速度",
+        value: outputSpeed,
+        display: `速度 ${outputSpeed}`,
+        defaultVisible: false,
+      },
+      {
+        id: "firstTokenLatency",
+        ...timing,
+        waiting: live?.waiting === true,
+        label: "首字延迟",
+        value: latency,
+        display: `首字 ${latency}`,
+        defaultVisible: false,
+      },
+      {
+        id: "turnOutputSpeed",
+        ...timing,
+        outputTokens: live?.outputTokens ?? null,
+        label: "综合速度",
+        value: turnSpeed,
+        display: `均速 ${turnSpeed}`,
         defaultVisible: false,
       },
       {
@@ -2221,7 +2338,7 @@ function formatAccountQuota(value, decimals = 1) {
 }
 
 function formatAccountTokens(value) {
-  if (!Number.isFinite(Number(value))) return "--";
+  if (value == null || !Number.isFinite(Number(value))) return "--";
   const number = Math.max(0, Number(value));
   if (number >= 100000000) return `${(number / 100000000).toFixed(2)}亿`;
   if (number >= 10000) return `${Math.round(number / 10000)}万`;
@@ -2334,19 +2451,20 @@ export function normalizeApiAccountView(profileResponse, logs, {
     };
   }
   const items = Array.isArray(logs) ? logs.filter((item) => item && typeof item === "object") : [];
-  const latest = [...items].sort((left, right) => (normalizeLogTimestamp(right.created_at) || 0) - (normalizeLogTimestamp(left.created_at) || 0))[0] || null;
   const dayStart = localStartOfDay(now);
-  const visibleTokens = items.reduce((sum, item) => sum + Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0), 0);
-  const totalTokens = Number.isSafeInteger(cumulativeTokens) && cumulativeTokens >= 0 ? cumulativeTokens : visibleTokens;
-  const visibleDayTokens = items.reduce((sum, item) => {
+  let latest = null, latestAt = 0, visibleTokens = 0, visibleDayTokens = 0;
+  for (const item of items) {
     const timestamp = normalizeLogTimestamp(item.created_at);
-    return timestamp && timestamp >= dayStart
-      ? sum + Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0)
-      : sum;
-  }, 0);
+    if (!latest || timestamp > latestAt) { latest = item; latestAt = timestamp || 0; }
+    const tokens = Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0);
+    visibleTokens += tokens;
+    if (timestamp && timestamp >= dayStart) visibleDayTokens += tokens;
+  }
+  const totalTokens = Number.isSafeInteger(cumulativeTokens) && cumulativeTokens >= 0
+    ? cumulativeTokens : truncated ? null : visibleTokens;
   const dayTokens = Number.isSafeInteger(persistentTodayTokens) && persistentTodayTokens >= 0
     ? persistentTodayTokens
-    : visibleDayTokens;
+    : truncated ? null : visibleDayTokens;
   const metrics = [
     { id: "balance", label: "账户余额", value: formatAccountQuota(profile.quota), display: `余额 ${formatAccountQuota(profile.quota)}`, defaultVisible: true },
     { id: "usedQuota", label: "累计已用额度", value: formatAccountQuota(profile.used_quota), display: `已用 ${formatAccountQuota(profile.used_quota)}`, defaultVisible: false },
@@ -2518,7 +2636,6 @@ export class ApiAccountUsageClient {
     this.timer = null;
     this.refreshing = null;
     this.stopped = true;
-    this.cachedLogs = [];
     this.view = normalizeApiAccountView(null, [], { refreshMs });
   }
 
@@ -2643,9 +2760,17 @@ export class ApiAccountUsageClient {
   }
 
   async readLogs() {
-    const response = await this.requestJson("/api/log/self", { p: 1, size: CCTQ_ACCOUNT_PAGE_SIZE });
-    const data = response?.data && typeof response.data === "object" ? response.data : response;
-    const items = Array.isArray(data?.items) ? [...data.items] : [];
+    const readPage = async (page) => {
+      const response = await this.requestJson("/api/log/self", { p: page, size: CCTQ_ACCOUNT_PAGE_SIZE });
+      const data = response?.data ?? response;
+      if (response?.success === false || !Array.isArray(data?.items)
+        || (!data.items.length && (page > 1 || Number(data.total) > 0))) {
+        throw new Error("API 账户日志分页缺失");
+      }
+      return data;
+    };
+    const data = await readPage(1);
+    const items = [...data.items];
     const total = Math.max(items.length, Number(data?.total) || 0);
     const pageSize = Math.max(1, Number(data?.page_size) || CCTQ_ACCOUNT_PAGE_SIZE);
     const pageCount = Math.ceil(total / pageSize);
@@ -2662,13 +2787,12 @@ export class ApiAccountUsageClient {
     if (!reachedCheckpoint && availablePages > 1) {
       for (let page = 2; page <= availablePages && !reachedCheckpoint; page += 1) {
         try {
-          const result = await this.requestJson("/api/log/self", { p: page, size: CCTQ_ACCOUNT_PAGE_SIZE });
-          const historyData = result?.data && typeof result.data === "object" ? result.data : result;
-          const historyItems = Array.isArray(historyData?.items) ? historyData.items : [];
+          const { items: historyItems } = await readPage(page);
           items.push(...historyItems);
           if (reachesCheckpoint(historyItems)) reachedCheckpoint = true;
         } catch {
           historyFailed = true;
+          break;
         }
       }
     }
@@ -2678,24 +2802,22 @@ export class ApiAccountUsageClient {
 
   async refresh() {
     if (this.refreshing) return this.refreshing;
+    if (!this.token || !this.userId) {
+      this.emit({ ...this.view, status: "unavailable", error: "未配置 API 账户令牌", nextRefreshAt: this.now() + this.refreshMs });
+      return;
+    }
     this.refreshing = (async () => {
-      if (!this.token || !this.userId) {
-        this.emit({ ...this.view, status: "unavailable", error: "未配置 API 账户令牌", nextRefreshAt: Date.now() + this.refreshMs });
-        return;
-      }
       try {
         const [profile, logResult] = await Promise.all([
           this.requestJson("/api/user/self"),
           this.readLogs(),
         ]);
-        const merged = new Map();
-        for (const item of logResult.items) merged.set(accountLogIdentity(item), item);
-        this.cachedLogs = [...merged.values()];
+        const now = this.now();
         const counters = logResult.complete
           ? this.updateCounter(logResult.items)
-          : this.counter && { totalTokens: this.counter.totalTokens, dailyTokens: this.counter.dailyTokens };
-        const now = this.now();
-        this.emit(normalizeApiAccountView(profile, this.cachedLogs, {
+          : this.counter && { totalTokens: this.counter.totalTokens,
+              dailyTokens: this.counter.dailyDate === localDateKey(now) ? this.counter.dailyTokens : null };
+        this.emit(normalizeApiAccountView(profile, logResult.items, {
           now,
           refreshMs: this.refreshMs,
           truncated: logResult.truncated,
@@ -2731,8 +2853,7 @@ export class ApiAccountUsageClient {
 }
 
 const resetForecastMetric = (id, label, hours, probability = null) => {
-  const valid = Number.isFinite(Number(probability)) && Number(probability) >= 0 && Number(probability) <= 1;
-  const value = valid ? `${(Number(probability) * 100).toFixed(1)}%` : "--";
+  const value = probability === null ? "--" : `${(probability * 100).toFixed(1)}%`;
   return {
     id,
     label,
@@ -2772,11 +2893,12 @@ export function normalizeResetForecastView(payload, {
   const valid = payload?.schemaVersion === "public-v1" && viewModel && typeof viewModel === "object";
   const probabilities = valid
     ? [viewModel.probability12h, viewModel.probability24h, viewModel.probability48h, viewModel.probability72h]
+      .map(value => typeof value === "string" && value.trim() ? Number(value) : value)
     : [];
   const probabilitiesValid = probabilities.length === 4
-    && probabilities.every((value) => Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1);
+    && probabilities.every(value => Number.isFinite(value) && value >= 0 && value <= 1);
   if (!valid || !probabilitiesValid) {
-    if (previous?.metrics?.length) {
+    if (Number.isFinite(previous?.fetchedAt) && previous.metrics?.length) {
       return { ...previous, status: "stale", error: "重置概率预测接口暂不可用，显示上次数据", nextRefreshAt: now + refreshMs };
     }
     return {
@@ -3100,7 +3222,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.4" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.6" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
@@ -3207,7 +3329,7 @@ export class UsageClient {
     this.authRevision = undefined;
     this.lastConfirmedAccountKey = undefined;
     this.resumeAccountSince = null;
-    this.quotaNotificationGeneration = 0;
+    this.pollQuotaUpdates = null;
     this.stopGeneration = 0;
     this.timer = null;
     this.refreshing = null;
@@ -3291,7 +3413,6 @@ export class UsageClient {
 
   handleNotification(method, params) {
     if (method !== "account/rateLimits/updated" || !params?.rateLimits) return;
-    this.quotaNotificationGeneration += 1;
     const byId = { ...(this.rateLimits?.rateLimitsByLimitId || {}) };
     const legacy = this.rateLimits?.rateLimits;
     if (legacy) {
@@ -3299,6 +3420,9 @@ export class UsageClient {
       byId[legacyId] = mergeRateLimitSnapshot(legacy, byId[legacyId]);
     }
     const limitId = params.rateLimits.limitId || "codex";
+    if (this.pollQuotaUpdates) {
+      this.pollQuotaUpdates.set(limitId, mergeRateLimitSnapshot(this.pollQuotaUpdates.get(limitId), params.rateLimits));
+    }
     // Sparse notifications must only inherit fields from their own quota pool.
     const rateLimits = mergeRateLimitSnapshot(byId[limitId], { ...params.rateLimits, limitId });
     byId[limitId] = rateLimits;
@@ -3334,7 +3458,7 @@ export class UsageClient {
       try {
         const rpc = await this.ensureConnected();
         const readStartedAt = Date.now();
-        const quotaGeneration = this.quotaNotificationGeneration;
+        const updates = this.pollQuotaUpdates = new Map();
         const [limitsResult, usageResult, accountResult, configResult] = await Promise.allSettled([
           rpc.request("account/rateLimits/read"),
           rpc.request("account/usage/read"),
@@ -3353,13 +3477,24 @@ export class UsageClient {
             : null;
           this.lastConfirmedAccountKey = accountKey;
         }
-        if (this.view.resumeAccountKey && accountResult.status === "fulfilled" && this.view.resumeAccountKey !== accountKey) {
+        const accountChanged = this.view.resumeAccountKey && accountResult.status === "fulfilled"
+          && this.view.resumeAccountKey !== accountKey;
+        if (accountChanged) {
           this.clearAccountUsage();
         }
-        // Another RPC may still be pending after the quota read returned.
-        // A notification received meanwhile takes precedence until the next full read.
-        const freshQuotaRead = limitsResult.status === "fulfilled" && quotaGeneration === this.quotaNotificationGeneration;
-        if (freshQuotaRead) this.rateLimits = limitsResult.value;
+        // Only a newer main-pool notice supersedes the subscription read.
+        // Keep concurrent model-specific patches separate from resume authorization.
+        const freshQuotaRead = limitsResult.status === "fulfilled" && !updates.has("codex");
+        if (freshQuotaRead) {
+          this.rateLimits = limitsResult.value;
+          if (updates.size && !accountChanged) {
+            const byId = { ...this.rateLimits?.rateLimitsByLimitId };
+            const legacy = this.rateLimits?.rateLimits;
+            if (legacy) byId[legacy.limitId || "codex"] ??= legacy;
+            for (const [id, patch] of updates) byId[id] = mergeRateLimitSnapshot(byId[id], patch);
+            this.rateLimits = { ...this.rateLimits, rateLimitsByLimitId: byId };
+          }
+        }
         if (usageResult.status === "fulfilled") this.tokenUsage = usageResult.value;
         if (accountResult.status === "fulfilled") this.accountSnapshot = accountResult.value;
         if (configResult.status === "fulfilled") this.configSnapshot = configResult.value;
@@ -3387,6 +3522,7 @@ export class UsageClient {
         }
         this.emitFailure(error);
       } finally {
+        this.pollQuotaUpdates = null;
         this.refreshing = null;
       }
     })();

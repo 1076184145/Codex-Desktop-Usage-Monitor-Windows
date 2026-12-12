@@ -1923,7 +1923,10 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
     metrics.push({
       id,
       label: `${label}剩余`,
-      ...(id === "secondaryRemaining" ? { quotaCapacity: view?.quotaCapacity ?? null } : {}),
+      ...(id === "secondaryRemaining" ? {
+        quotaCapacity: view?.quotaCapacity ?? null,
+        previousQuotaCapacity: view?.previousQuotaCapacity ?? null,
+      } : {}),
       display: `${label} ${remainingValue}`,
       detail: `${label}剩余：${remainingValue}`,
       value: remainingValue,
@@ -2948,7 +2951,9 @@ export class CombinedUsageClient {
 
   emit() {
     const officialView = mergeOfficialLocalUsage(this.officialView, this.localOfficialView, new Date());
-    officialView.quotaCapacity = this.history?.estimateQuota(this.officialView) ?? null;
+    const cycles = this.history?.estimateQuotaCycles(this.officialView);
+    officialView.quotaCapacity = cycles?.current ?? null;
+    officialView.previousQuotaCapacity = cycles?.previous ?? null;
     this.onUpdate({
       ...officialView,
       schemaVersion: 2,

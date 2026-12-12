@@ -121,7 +121,10 @@
       detail: typeof item.detail === "string" ? item.detail.slice(0, 96) : null,
       value: typeof item.value === "string" ? item.value.slice(0, 48) : null,
       lastTurnSpeed: id === "lastTurnTokens" ? normalizeTurnSpeed(item.lastTurnSpeed) : null,
-      quotaCapacity: id === "secondaryRemaining" ? normalizeQuotaCapacity(item.quotaCapacity) : null,
+      quotaCapacity: id === "secondaryRemaining" && !item.quotaCapacity?.previousWeek
+        ? normalizeQuotaCapacity(item.quotaCapacity) : null,
+      previousQuotaCapacity: id === "secondaryRemaining"
+        ? normalizeQuotaCapacity(item.previousQuotaCapacity ?? (item.quotaCapacity?.previousWeek ? item.quotaCapacity : null)) : null,
       sessionCost: id === "currentTaskTokens" && Number.isFinite(item.sessionCost?.usd) && item.sessionCost.usd >= 0
         ? { usd: item.sessionCost.usd, usedDefault: item.sessionCost.usedDefault === true, partial: item.sessionCost.partial === true }
         : null,
@@ -482,6 +485,7 @@
         value: remainingValue,
         resetsAt: metric.resetsAt,
         quotaCapacity: metric.quotaCapacity,
+        previousQuotaCapacity: metric.previousQuotaCapacity,
         defaultVisible,
       });
     }
@@ -590,6 +594,7 @@
     :host([data-quota-summary="true"][data-quota-compact="true"]) .usage-summary-item + .usage-summary-item::before { left: 2px; }
     .usage-quota-row.usage-detail-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 6px; padding-block: 3px; }
     .usage-quota-row .usage-detail-value { max-width: 100%; margin-inline-start: auto; }
+    .usage-quota-reference { flex: 0 0 100%; text-align: end; opacity: .78; font-size: .92em; font-variant-numeric: tabular-nums; }
     .usage-summary-auto-resume { gap: 5px; overflow: visible; }
     :host([data-minimal="true"]) .usage-summary-auto-resume { gap: 0; }
     .usage-summary-toggle { flex: 0 0 24px; }
@@ -1054,7 +1059,7 @@
     const money = usd === null ? "--" : "$" + usd.toFixed(2);
     const exact = tokens.toLocaleString(t.language === "en" ? "en-US" : "zh-CN");
     const hint = [t("quotaHint", { tokens: exact,
-      usd: money, drop: Number(estimate.drop.toFixed(2)) }), monthly && t("quotaMonthHint"), estimate.previousWeek && t("quotaPrevious"),
+      usd: money, drop: Number(estimate.drop.toFixed(2)) }), monthly && t("quotaMonthHint"), estimate.drop < 5 && t("quotaEarly"),
       estimate.usedDefault && t("sessionCostDefault"), usd === null && t("quotaUnpriced")].filter(Boolean).join(" ");
     return { label, short, value: quotaNumber[t.language].format(tokens) + "/" + money,
       compact: narrowQuotaNumber[t.language].format(tokens) + "/" + (usd !== null && usd >= 10 ? "$" + Math.round(usd) : money),
@@ -1651,6 +1656,14 @@
                 value.textContent = quota.detail ?? quota.value;
                 detail.title = quota.hint;
                 detail.append(label, value);
+                if (metric.previousQuotaCapacity) {
+                  const prior = quotaPeriod(metric.previousQuotaCapacity, monthly, t);
+                  const reference = document.createElement("span");
+                  reference.className = "usage-quota-reference";
+                  reference.textContent = t("quotaPrevious") + " ≈" + prior.value;
+                  reference.title = t("quotaSeparate") + " " + prior.hint;
+                  detail.append(reference);
+                }
                 children.push(detail);
               }
             }

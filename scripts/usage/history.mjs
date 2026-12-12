@@ -91,7 +91,7 @@ export class UsageHistory {
     this.buckets = new Map();
     this.seen = new Map();
     this.quotaEvents = new Map();
-    this.quotaRange = null;
+    this.quotaRanges = [];
     this.quotaSamples = [];
     this.pendingQuota = null;
     this.updatedAt = null;
@@ -164,7 +164,7 @@ export class UsageHistory {
     const cutoff = now - RETENTION;
     for (const [key,b] of this.buckets) if (b.start < cutoff || b.start > now + HOUR) { this.buckets.delete(key); this.changed(); }
     for (const [key,at] of this.seen) if (at < cutoff || at > now + HOUR) {
-      this.seen.delete(key); this.quotaEvents.delete(key); this.quotaRange = null; this.changed();
+      this.seen.delete(key); this.quotaEvents.delete(key); this.quotaRanges.length = 0; this.changed();
     }
     if (this.seen.size < MAX_EVENTS && this.error === CAPACITY_ERROR) { this.error = null; this.cached = null; }
     if (this.pendingQuota && (this.pendingQuota.at < cutoff || this.pendingQuota.at > now)) this.pendingQuota = null;
@@ -186,7 +186,7 @@ export class UsageHistory {
     if (old && old[0] === tokens && old[1] === price && old[2] === (cost?.usedDefault === true)) return;
     this.quotaEvents.set(key, [tokens, price, cost?.usedDefault === true]);
     const at = this.seen.get(key);
-    if (this.quotaRange && this.quotaRange.start < at && at <= this.quotaRange.end) this.quotaRange = null;
+    if (this.quotaRanges.length) this.quotaRanges = this.quotaRanges.filter(r => at <= r.start || at > r.end);
     this.dirty = true;
   }
   recordToken(event, identity, cost = null) {
@@ -264,7 +264,8 @@ export class UsageHistory {
     this.changed(at);
   }
   measuredUsage(start, end) {
-    if (this.quotaRange?.start === start && this.quotaRange.end === end) return this.quotaRange;
+    const cached = this.quotaRanges.find(r => r.start === start && r.end === end);
+    if (cached) return cached;
     let tokens = 0, microUsd = 0, usedDefault = false, missingAt = null;
     for (const [key, at] of this.seen) {
       if (at <= start || at > end) continue;
@@ -275,60 +276,76 @@ export class UsageHistory {
       else if (microUsd !== null) microUsd += entry[1];
       usedDefault ||= entry[2];
     }
-    return this.quotaRange = { start, end, tokens, microUsd, usedDefault, missingAt };
+    const range = { start, end, tokens, microUsd, usedDefault, missingAt };
+    this.quotaRanges.unshift(range);
+    this.quotaRanges.length = Math.min(this.quotaRanges.length, 2);
+    return range;
   }
   estimateQuota(view) {
+    // Legacy consumers expect a single tagged estimate for the last recorded
+    // observation. The monitor reads estimateQuotaCycles directly.
+    const { current, previous } = this.estimateQuotaCycles(view);
+    if (current || !previous) return current;
+    const latest = this.pendingQuota ?? this.quotaSamples.at(-1);
+    return latest?.at === view.quotaObservedAt ? previous : null;
+  }
+  estimateQuotaCycles(view) {
+    const empty = { current: null, previous: null };
     const scope = quotaScope(view);
     const week = view?.windows?.find(w => (!w.limitId || w.limitId === "codex") && quotaWindowId(w.windowDurationMins) === "secondaryRemaining");
     const now = this.now(), reset = week?.resetsAt, weekMs = week?.windowDurationMins * 60000;
     if (!scope || !Number.isSafeInteger(reset) || now >= reset * 1000 || now < (reset - resetToleranceSec) * 1000 - weekMs
-        || percent(week.remainingPercent) === null || this.error === CAPACITY_ERROR) return null;
-    // Split at resets, account changes and manual refills. Stop at the first observation
-    // of each decrease so continued use after a window is exhausted cannot inflate its estimate.
-    let segment = [], previousWeek = [];
+        || percent(week.remainingPercent) === null || this.error === CAPACITY_ERROR) return empty;
+    let segment = [], previous = [];
     for (const sample of this.quotaSamples) {
       const legacy = !view.quotaAccountKey && !sample.scope && sameWeeklyReset(sample.secondaryResetsAt, reset) && Number.isFinite(view.resumeAccountSince)
         && sample.at >= view.resumeAccountSince;
-      if (sample.scope !== scope && !legacy) { segment = []; previousWeek = []; continue; }
+      if (sample.scope !== scope && !legacy) { segment = []; previous = []; continue; }
       const end = sample.secondaryResetsAt;
       if (!Number.isFinite(end) || end > reset + resetToleranceSec || end * 1000 < now - weekMs || sample.secondaryRemaining === null
           || sample.at < (end - resetToleranceSec) * 1000 - weekMs || sample.at >= end * 1000 || sample.at > now) continue;
       const last = segment.at(-1);
-      if (last && !sameWeeklyReset(end, segment[0].secondaryResetsAt)) {
-        // While full, the server may move the reset forward on every poll.
-        // These single-sample windows must not displace a measured decline.
-        if (last.secondaryResetsAt < reset && segment[0].secondaryRemaining - last.secondaryRemaining >= 1) {
-          previousWeek = segment;
-        }
+      if (last && (!sameWeeklyReset(end, segment[0].secondaryResetsAt) || sample.secondaryRemaining > last.secondaryRemaining)) {
+        // A top-up can keep its old deadline. A full, sliding window can also
+        // change deadline on every poll before any use. Neither is usage.
+        if (segment[0].secondaryRemaining - last.secondaryRemaining >= 1) previous = segment;
         segment = [];
-      } else if (last && sample.secondaryRemaining > last.secondaryRemaining) segment = [];
+      }
       segment.push(sample);
     }
-    for (const observations of [segment, previousWeek]) {
-      if (observations.length < 2) continue;
-      const last = observations.at(-1);
-      const end = observations.find(s => s.secondaryRemaining === last.secondaryRemaining);
-      const older = !sameWeeklyReset(end.secondaryResetsAt, reset);
-      if (older && !observations.every(s => s.scope === scope)) continue;
-      let first = observations[0];
-      if (first.secondaryRemaining - end.secondaryRemaining < 1) continue;
-      let usage = this.measuredUsage(first.at, end.at);
-      if (usage.missingAt !== null) {
-        first = observations.find(s => s.at >= usage.missingAt && s.at < end.at);
-        if (!first) continue;
-        usage = this.measuredUsage(first.at, end.at);
-      }
-      const drop = first.secondaryRemaining - end.secondaryRemaining;
-      if (drop < 1 || !validCount(usage.tokens) || !usage.tokens || usage.missingAt !== null) continue;
-      const fullWeek = usage.tokens * 100 / drop;
-      const weeklyTokens = Math.round(fullWeek), monthlyTokens = Math.round(fullWeek * 30 / 7);
-      if (!Number.isSafeInteger(monthlyTokens)) continue;
-      const weeklyUsd = usage.microUsd === null ? null : usage.microUsd / 1e6 * 100 / drop;
-      const hasPrice = validPrice(weeklyUsd) && Number.isFinite(weeklyUsd * 30 / 7);
-      return { weeklyTokens, monthlyTokens, weeklyUsd: hasPrice ? weeklyUsd : null, monthlyUsd: hasPrice ? weeklyUsd * 30 / 7 : null,
-        drop, usedDefault: usage.usedDefault, previousWeek: older };
+    // The live view may have rolled over before its first sample is persisted.
+    const tail = segment.at(-1);
+    if (tail && (!sameWeeklyReset(tail.secondaryResetsAt, reset) || week.remainingPercent > tail.secondaryRemaining)) {
+      if (segment[0].secondaryRemaining - tail.secondaryRemaining >= 1) previous = segment;
+      segment = [];
     }
-    return null;
+    return {
+      current: this.estimateSegment(segment, false),
+      previous: previous.every(s => s.scope === scope) ? this.estimateSegment(previous, true) : null,
+    };
+  }
+  estimateSegment(observations, previousWeek) {
+    if (observations.length < 2) return null;
+    const last = observations.at(-1);
+    // Use the first observation of the latest drop, never any later plateau.
+    const end = observations.find(s => s.secondaryRemaining === last.secondaryRemaining);
+    let first = observations[0];
+    if (first.secondaryRemaining - end.secondaryRemaining < 1) return null;
+    let usage = this.measuredUsage(first.at, end.at);
+    if (usage.missingAt !== null) {
+      first = observations.find(s => s.at >= usage.missingAt && s.at < end.at);
+      if (!first) return null;
+      usage = this.measuredUsage(first.at, end.at);
+    }
+    const drop = first.secondaryRemaining - end.secondaryRemaining;
+    if (drop < 1 || !validCount(usage.tokens) || !usage.tokens || usage.missingAt !== null) return null;
+    const fullWeek = usage.tokens * 100 / drop;
+    const weeklyTokens = Math.round(fullWeek), monthlyTokens = Math.round(fullWeek * 30 / 7);
+    if (!Number.isSafeInteger(monthlyTokens)) return null;
+    const weeklyUsd = usage.microUsd === null ? null : usage.microUsd / 1e6 * 100 / drop;
+    const hasPrice = validPrice(weeklyUsd) && Number.isFinite(weeklyUsd * 30 / 7);
+    return { weeklyTokens, monthlyTokens, weeklyUsd: hasPrice ? weeklyUsd : null, monthlyUsd: hasPrice ? weeklyUsd * 30 / 7 : null,
+      drop, usedDefault: usage.usedDefault, previousWeek };
   }
   snapshot() {
     this.prune();

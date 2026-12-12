@@ -308,6 +308,10 @@ function usageModel(record) {
   return normalizeLocalId(record?.model ?? record?.model_slug ?? record?.modelSlug);
 }
 
+function usageTier(record) {
+  return normalizeLocalId(record?.service_tier ?? record?.serviceTier);
+}
+
 export function conversationTokenDelta(current, previous) {
   if (!Number.isSafeInteger(current) || current < 0) return null;
   if (!Number.isSafeInteger(previous) || previous < 0) return current;
@@ -357,10 +361,12 @@ export function parseLocalTokenContextEvent(line) {
   if (item?.type === "turn_context") {
     const turnId = normalizeLocalId(item?.payload?.turn_id ?? item?.payload?.turnId);
     const model = usageModel(item.payload) ?? usageModel(item.payload?.collaboration_mode?.settings);
-    if (!turnId && model) return { kind: "model", model };
+    const serviceTier = usageTier(item.payload);
+    if (!turnId && model) return { kind: "model", model, ...(serviceTier && { serviceTier }) };
     return turnId ? {
       kind: "turn",
       ...(model && { model }),
+      ...(serviceTier && { serviceTier }),
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       turnId,
     } : null;
@@ -374,9 +380,11 @@ export function parseLocalTokenContextEvent(line) {
       ?? settings?.modelProvider,
     );
     const model = usageModel(settings);
-    return modelProvider || model ? {
+    const serviceTier = usageTier(settings);
+    return modelProvider || model || serviceTier ? {
       kind: "settings",
       ...(model && { model }),
+      ...(serviceTier && { serviceTier }),
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       modelProvider,
     } : null;
@@ -510,6 +518,7 @@ export function parseLocalTokenUsageEvent(line, expectedDate = null) {
     totalCachedInputTokens,
     totalOutputTokens: readTokenField(total, "outputTokens", "output_tokens"),
     model: usageModel(last) ?? usageModel(payload.info) ?? usageModel(payload.tokenUsage) ?? usageModel(payload),
+    serviceTier: usageTier(last) ?? usageTier(payload.info) ?? usageTier(payload.tokenUsage) ?? usageTier(payload),
     inputTokens,
     cachedInputTokens,
     outputTokens: readTokenField(last, "outputTokens", "output_tokens"),
@@ -1365,6 +1374,8 @@ export class LocalCodexTokenTracker {
           currentProvider: null,
           settingsModel: null,
           currentModel: null,
+          settingsTier: null,
+          turnTier: null,
           currentTurnId: null,
           currentTurnTokens: 0,
           lastCompletedTurnTokens: null,
@@ -1413,10 +1424,16 @@ export class LocalCodexTokenTracker {
                 }
               } else if (context.kind === "settings") {
                 if (context.modelProvider) state.currentProvider = context.modelProvider;
+                if (context.model || context.serviceTier) {
+                  state.settingsTier = context.serviceTier ?? null;
+                  state.turnTier = null;
+                }
                 if (context.model) state.currentModel = state.settingsModel = context.model;
               } else if (context.kind === "model") {
                 state.currentModel = context.model;
+                state.turnTier = context.serviceTier ?? null;
               } else if (context.kind === "turn") {
+                if (context.serviceTier || context.turnId !== state.currentTurnId) state.turnTier = context.serviceTier ?? null;
                 if (context.model || context.turnId !== state.currentTurnId) state.currentModel = context.model ?? state.settingsModel;
                 state.executionTurnId = context.turnId;
                 if (state.quotaExceeded && Number(context.timestamp) > Number(state.quotaExceeded.timestamp)) {
@@ -1455,7 +1472,10 @@ export class LocalCodexTokenTracker {
             }
             const taskStarted = parseLocalTaskStartedEvent(line);
             if (taskStarted) {
-              if (taskStarted.turnId && taskStarted.turnId !== state.executionTurnId) state.currentModel = state.settingsModel;
+              if (taskStarted.turnId && taskStarted.turnId !== state.executionTurnId) {
+                state.currentModel = state.settingsModel;
+                state.turnTier = null;
+              }
               state.executionTurnId = taskStarted.turnId;
               if (state.forked && !state.forkReady) {
                 const turnTimestamp = uuidV7Timestamp(taskStarted.turnId) ?? taskStarted.timestamp;
@@ -1550,6 +1570,12 @@ export class LocalCodexTokenTracker {
                 } catch {}
               }
               return;
+            }
+            // Keep the logged tier with each request for both session and quota pricing.
+            // A settings record from a different model is not evidence of Fast mode.
+            const requestModel = event.model ?? state.currentModel ?? state.settingsModel;
+            if (!event.serviceTier && requestModel === (state.currentModel ?? state.settingsModel)) {
+              event.serviceTier = state.turnTier ?? (requestModel === state.settingsModel ? state.settingsTier : null);
             }
             this.observeExecution(state, { timestamp: event.timestamp, turnId: state.executionTurnId || state.currentTurnId }, "activity");
             const previousTotalTokens = state.lastTotalTokens;

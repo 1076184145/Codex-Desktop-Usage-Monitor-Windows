@@ -12,6 +12,13 @@ export function loadModelRates(file = new URL("../../config/model-rates.json", i
     for (const [name, rate] of Object.entries(table.models)) {
       const id = name.trim().toLowerCase();
       if (!id || !validRate(rate) || models.has(id)) throw new Error("Invalid or duplicate model rate.");
+      if (rate.fastMultiplier !== undefined && !(Number.isFinite(rate.fastMultiplier) && rate.fastMultiplier > 0)) {
+        throw new Error("Invalid Fast multiplier.");
+      }
+      const long = rate.longContext;
+      if (long !== undefined && (!validRate(long) || !Number.isSafeInteger(long.aboveInputTokens) || long.aboveInputTokens < 0)) {
+        throw new Error("Invalid long-context rate.");
+      }
       models.set(id, rate);
     }
     return { default: table.default, models };
@@ -43,7 +50,10 @@ export function estimateRequestCost(event, previous, rates) {
 
   const model = event.model || "";
   const rate = rates.models.get(model) ?? rates.models.get(model.replace(/-\d{4}-\d{2}-\d{2}$/, ""));
-  const { input: inputRate, cachedInput: cacheRate, output: outputRate } = rate ?? rates.default;
-  const microUsd = (input - cached) * inputRate + cached * cacheRate + output * outputRate;
+  const long = rate?.longContext;
+  const band = long && input > long.aboveInputTokens ? long : rate ?? rates.default;
+  const fast = event.serviceTier === "priority" || event.serviceTier === "fast";
+  const multiplier = fast ? (rate?.fastMultiplier ?? 1) : 1;
+  const microUsd = ((input - cached) * band.input + cached * band.cachedInput + output * band.output) * multiplier;
   return Number.isFinite(microUsd) ? { microUsd, usedDefault: !rate } : null;
 }

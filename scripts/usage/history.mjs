@@ -295,7 +295,11 @@ export class UsageHistory {
           || sample.at < (end - resetToleranceSec) * 1000 - weekMs || sample.at >= end * 1000 || sample.at > now) continue;
       const last = segment.at(-1);
       if (last && !sameWeeklyReset(end, segment[0].secondaryResetsAt)) {
-        if (last.secondaryResetsAt < reset) previousWeek = segment;
+        // While full, the server may move the reset forward on every poll.
+        // These single-sample windows must not displace a measured decline.
+        if (last.secondaryResetsAt < reset && segment[0].secondaryRemaining - last.secondaryRemaining >= 1) {
+          previousWeek = segment;
+        }
         segment = [];
       } else if (last && sample.secondaryRemaining > last.secondaryRemaining) segment = [];
       segment.push(sample);

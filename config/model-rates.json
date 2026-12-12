@@ -1,10 +1,15 @@
 {
   "unit": "USD per 1,000,000 tokens",
-  "basis": "Standard API text rates, short context. Cache writes use the ordinary input rate. The default applies to missing or unlisted model IDs.",
+  "basis": "API text rates. Standard unless a model has a Fast multiplier and a Fast tier was logged. Optional long-context rates apply to the whole request above the input threshold. Cache writes count as ordinary input. Unknown models use the default.",
   "source": "https://developers.openai.com/api/docs/pricing",
-  "asOf": "2026-12-01",
+  "asOf": "2026-12-11",
   "default": { "input": 2, "cachedInput": 0.10, "output": 10 },
   "models": {
+    "gpt-6.3-astra": {
+      "input": 8, "cachedInput": 0.40, "output": 40,
+      "fastMultiplier": 2,
+      "longContext": { "aboveInputTokens": 272000, "input": 16, "cachedInput": 0.80, "output": 60 }
+    },
     "gpt-6.2-astra": { "input": 8, "cachedInput": 0.40, "output": 40 },
     "gpt-6.2-sol": { "input": 2, "cachedInput": 0.10, "output": 10 },
     "gpt-6.1-sol": { "input": 2, "cachedInput": 0.10, "output": 10 },
